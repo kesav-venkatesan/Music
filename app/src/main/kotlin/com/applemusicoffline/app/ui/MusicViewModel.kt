@@ -2194,7 +2194,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private fun persistUploadQueue(list: List<CloudUploadQueueItem>) {
         runCatching {
             val arr = org.json.JSONArray()
-            list.take(100).forEach { it ->
+            list.forEach { it ->
                 arr.put(org.json.JSONObject().apply {
                     put("id", it.id)
                     put("title", it.title)
@@ -2213,7 +2213,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private fun upsertCloudUploadItem(item: CloudUploadQueueItem) {
         _ui.update { st ->
             val rest = st.cloudUploadQueue.filterNot { it.id == item.id }
-            val updated = (listOf(item) + rest).take(100)
+            val updated = listOf(item) + rest
             persistUploadQueue(updated)
             st.copy(cloudUploadQueue = updated)
         }

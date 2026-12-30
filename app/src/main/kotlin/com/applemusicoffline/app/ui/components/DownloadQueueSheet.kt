@@ -1,8 +1,11 @@
 package com.applemusicoffline.app.ui.components
 
+import android.widget.Toast
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -49,12 +52,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.applemusicoffline.app.data.DownloadQueueSnapshot
 import com.applemusicoffline.app.data.DownloadQueueStatus
+import com.applemusicoffline.app.data.GlobalMusicClient
 import com.applemusicoffline.app.data.MusicDatabase
 import com.applemusicoffline.app.data.formatFileSize
 import com.applemusicoffline.app.ui.CloudUploadQueueItem
@@ -343,12 +350,15 @@ private fun TransfersEmptyState(title: String, subtitle: String) {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun CloudUploadQueueRow(
     item: CloudUploadQueueItem,
     onRetry: () -> Unit,
     onRemove: () -> Unit
 ) {
+    val context = LocalContext.current
+    val haptics = LocalHapticFeedback.current
     val statusColor = when (item.status) {
         "UPLOADING" -> TransferBlue
         "COMPLETED" -> TransferGreen
@@ -357,6 +367,14 @@ private fun CloudUploadQueueRow(
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .combinedClickable(
+                onClick = {},
+                onLongClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    GlobalMusicClient.copyToClipboard(context, "Song Name", item.title)
+                    Toast.makeText(context, "Copied: ${item.title}", Toast.LENGTH_SHORT).show()
+                }
+            )
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(7.dp)
     ) {
@@ -438,6 +456,7 @@ private fun CloudUploadQueueRow(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun DownloadQueueRow(
     item: MusicDatabase.StoredDownloadItem,
@@ -448,6 +467,8 @@ private fun DownloadQueueRow(
     onRemove: () -> Unit,
     onPlay: () -> Unit
 ) {
+    val context = LocalContext.current
+    val haptics = LocalHapticFeedback.current
     val pct = if (item.totalBytes > 0L) (item.downloadedBytes.toFloat() / item.totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
     val statusColor = when (item.status) {
         DownloadQueueStatus.DOWNLOADING.name -> TransferBlue
@@ -461,6 +482,14 @@ private fun DownloadQueueRow(
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .combinedClickable(
+                onClick = {},
+                onLongClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    GlobalMusicClient.copyToClipboard(context, "Song Name", item.title)
+                    Toast.makeText(context, "Copied: ${item.title}", Toast.LENGTH_SHORT).show()
+                }
+            )
             .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(7.dp)
     ) {

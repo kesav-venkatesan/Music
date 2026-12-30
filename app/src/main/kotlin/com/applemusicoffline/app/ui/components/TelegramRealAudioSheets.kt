@@ -9,9 +9,11 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.ui.graphics.Path
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -243,53 +245,18 @@ fun TelegramRealAudioQuerySheet(
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
-                if (editableQuery != builtQuery) {
-                    Spacer(Modifier.width(6.dp))
-                    Icon(
-                        Icons.Rounded.Refresh,
-                        contentDescription = "Reset from checkboxes",
-                        tint = AppleTextSecondary,
-                        modifier = Modifier
-                            .size(20.dp)
-                            .clip(CircleShape)
-                            .clickable { editableQuery = builtQuery }
-                            .padding(2.dp)
-                    )
-                }
-                if (editableQuery.isNotEmpty()) {
-                    Spacer(Modifier.width(6.dp))
-                    Icon(
-                        Icons.Rounded.Close,
-                        contentDescription = "Clear",
-                        tint = AppleTextSecondary,
-                        modifier = Modifier
-                            .size(20.dp)
-                            .clip(CircleShape)
-                            .clickable { editableQuery = "" }
-                            .padding(2.dp)
-                    )
-                }
-            }
-
-            // AI Verify & Replace button: checks movie name, lyric/alternate title, singers, director & year!
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
+                Spacer(Modifier.width(8.dp))
+                // Small sleek Gemini 4-point star logo button (replaces X, Reset & big AI pill!)
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(
-                            Brush.horizontalGradient(
-                                listOf(Color(0xFF3A1D2E), Color(0xFF232238))
-                            )
-                        )
-                        .border(0.7.dp, AppleRed.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(Color.White.copy(alpha = 0.08f))
+                        .border(0.6.dp, Color(0xFF9B72CB).copy(alpha = 0.5f), CircleShape)
                         .clickable(enabled = !isVerifyingAi) {
                             scope.launch {
                                 isVerifyingAi = true
-                                aiNote = "Checking official song details…"
+                                aiNote = null
                                 val res = GlobalMusicClient.verifyAndCorrectTrackWithAi(
                                     track = currentTrack,
                                     userQuery = finalQuery,
@@ -305,35 +272,19 @@ fun TelegramRealAudioQuerySheet(
                                 aiNote = res.summary
                                 isVerifyingAi = false
                             }
-                        }
-                        .padding(horizontal = 13.dp, vertical = 8.dp)
+                        },
+                    contentAlignment = Alignment.Center
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        if (isVerifyingAi) {
-                            CircularProgressIndicator(
-                                color = Color(0xFFFF8CA2),
-                                strokeWidth = 1.8.dp,
-                                modifier = Modifier.size(14.dp)
-                            )
-                        } else {
-                            Icon(Icons.Rounded.AutoAwesome, null, tint = Color(0xFFFF8CA2), modifier = Modifier.size(15.dp))
-                        }
-                        Text(
-                            if (isVerifyingAi) "Verifying…" else "AI Fix Details",
-                            color = Color.White,
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.SemiBold
+                    if (isVerifyingAi) {
+                        CircularProgressIndicator(
+                            color = Color(0xFF9B72CB),
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(16.dp)
                         )
+                    } else {
+                        GeminiSparkleMark(modifier = Modifier.size(19.dp))
                     }
                 }
-                Text(
-                    "Fixes lyric / wrong titles using movie info",
-                    color = AppleTextSecondary.copy(alpha = 0.8f),
-                    fontSize = 11.5.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
             }
             aiNote?.let { note ->
                 Text(
@@ -445,6 +396,31 @@ fun TelegramRealAudioQuerySheet(
             }
             Spacer(Modifier.height(8.dp))
         }
+    }
+}
+
+@Composable
+fun GeminiSparkleMark(modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val cx = w / 2f
+        val cy = h / 2f
+        val k = 0.16f
+        val p = Path().apply {
+            moveTo(cx, 0f)
+            quadraticTo(cx + w * k, cy - h * k, w, cy)
+            quadraticTo(cx + w * k, cy + h * k, cx, h)
+            quadraticTo(cx - w * k, cy + h * k, 0f, cy)
+            quadraticTo(cx - w * k, cy - h * k, cx, 0f)
+            close()
+        }
+        drawPath(
+            path = p,
+            brush = Brush.linearGradient(
+                colors = listOf(Color(0xFF4285F4), Color(0xFF9B72CB), Color(0xFFD96570))
+            )
+        )
     }
 }
 

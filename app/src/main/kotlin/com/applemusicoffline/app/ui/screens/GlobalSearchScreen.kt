@@ -860,13 +860,13 @@ fun GlobalSearchScreen(
             sessionState.visibleMoviesLimitState.value = 25
         }
         loadStatusText = "Loading ${dir.name}'s movies…"
-        personLiveStage = "starting · v2.4.1"
+        personLiveStage = "starting · v2.4.2"
         val watchdog = launch {
             delay(15_000L)
             if (isLoading && selectedDirector?.name == dir.name) {
                 isLoading = false
                 if (personMovies.isEmpty() && personLoadError == null) {
-                    personLoadError = "v2.4.1 · Timed out (>15s). Tap Retry."
+                    personLoadError = "v2.4.2 · Timed out (>15s). Tap Retry."
                 }
             }
         }
@@ -897,7 +897,7 @@ fun GlobalSearchScreen(
         } catch (ce: kotlinx.coroutines.CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            personLoadError = "v2.4.1 crash: ${t.javaClass.simpleName}: ${t.message?.take(60).orEmpty()}"
+            personLoadError = "v2.4.2 crash: ${t.javaClass.simpleName}: ${t.message?.take(60).orEmpty()}"
         } finally {
             watchdog.cancel()
             isLoading = false
@@ -945,13 +945,13 @@ fun GlobalSearchScreen(
             sessionState.visibleMoviesLimitState.value = 25
         }
         loadStatusText = "Loading ${actor.name}'s movies…"
-        personLiveStage = "starting · v2.4.1"
+        personLiveStage = "starting · v2.4.2"
         val watchdog = launch {
             delay(15_000L)
             if (isLoading && selectedActor?.name == actor.name) {
                 isLoading = false
                 if (personMovies.isEmpty() && personLoadError == null) {
-                    personLoadError = "v2.4.1 · Timed out (>15s). Tap Retry."
+                    personLoadError = "v2.4.2 · Timed out (>15s). Tap Retry."
                 }
             }
         }
@@ -982,7 +982,7 @@ fun GlobalSearchScreen(
         } catch (ce: kotlinx.coroutines.CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            personLoadError = "v2.4.1 crash: ${t.javaClass.simpleName}: ${t.message?.take(60).orEmpty()}"
+            personLoadError = "v2.4.2 crash: ${t.javaClass.simpleName}: ${t.message?.take(60).orEmpty()}"
         } finally {
             watchdog.cancel()
             isLoading = false
@@ -1891,7 +1891,7 @@ fun GlobalSearchScreen(
                                 fontSize = 13.sp
                             )
                             Text(
-                                personLiveStage.ifBlank { "Checking Apple Music & Wikipedia" } + " · v2.4.1",
+                                personLiveStage.ifBlank { "Checking Apple Music & Wikipedia" } + " · v2.4.2",
                                 color = AppleTextSecondary.copy(alpha = 0.65f),
                                 fontSize = 11.sp,
                                 textAlign = TextAlign.Center,
@@ -1904,7 +1904,7 @@ fun GlobalSearchScreen(
                                             .clip(RoundedCornerShape(18.dp))
                                             .background(AppleCardElevated)
                                             .clickable {
-                                                val msg = "v2.4.1 · ${elapsedSec}s · ${personLiveStage.ifBlank { "init" }}"
+                                                val msg = "v2.4.2 · ${elapsedSec}s · ${personLiveStage.ifBlank { "init" }}"
                                                 GlobalMusicClient.copyToClipboard(context, "Discover Diagnostic", msg)
                                                 Toast.makeText(context, "Diagnostic copied", Toast.LENGTH_SHORT).show()
                                             }
@@ -1928,7 +1928,7 @@ fun GlobalSearchScreen(
                 } else if (filteredMovies.isEmpty()) {
                     val diagText = personLoadError?.takeIf { it.isNotBlank() }
                         ?: GlobalMusicClient.lastPersonLoadSummary.takeIf { it.isNotBlank() }
-                        ?: "v2.4.1 · No response details"
+                        ?: "v2.4.2 · No response details"
                     Box(Modifier.weight(1f).fillMaxWidth().padding(28.dp), contentAlignment = Alignment.Center) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             Text(
@@ -4008,38 +4008,17 @@ private fun TelegramSendBuilderSheet(
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
-                if (editableMessage != builtMessage) {
-                    IconButton(onClick = { editableMessage = builtMessage }) {
-                        Icon(Icons.Rounded.Refresh, "Reset", tint = AppleTextSecondary, modifier = Modifier.size(18.dp))
-                    }
-                }
-                if (editableMessage.isNotEmpty()) {
-                    IconButton(onClick = { editableMessage = "" }) {
-                        Icon(Icons.Rounded.Close, "Clear", tint = AppleTextSecondary, modifier = Modifier.size(18.dp))
-                    }
-                }
-                IconButton(onClick = {
-                    GlobalMusicClient.copyToClipboard(context, "Telegram Query", finalMessage)
-                    Toast.makeText(context, "Copied: $finalMessage", Toast.LENGTH_SHORT).show()
-                }) {
-                    Icon(Icons.Rounded.ContentCopy, "Copy", tint = Color.White, modifier = Modifier.size(18.dp))
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
+                Spacer(Modifier.width(6.dp))
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(Color(0xFF2B1A26))
-                        .border(0.7.dp, AppleRed.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .background(Color.White.copy(alpha = 0.08f))
+                        .border(0.6.dp, Color(0xFF9B72CB).copy(alpha = 0.5f), CircleShape)
                         .clickable(enabled = !isVerifyingAi) {
                             scope.launch {
                                 isVerifyingAi = true
-                                aiNote = "Checking official song details…"
+                                aiNote = null
                                 val res = GlobalMusicClient.verifyAndCorrectTrackWithAi(
                                     track = currentTrack,
                                     userQuery = finalMessage,
@@ -4055,35 +4034,25 @@ private fun TelegramSendBuilderSheet(
                                 aiNote = res.summary
                                 isVerifyingAi = false
                             }
-                        }
-                        .padding(horizontal = 13.dp, vertical = 8.dp)
+                        },
+                    contentAlignment = Alignment.Center
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        if (isVerifyingAi) {
-                            CircularProgressIndicator(
-                                color = Color(0xFFFF8CA2),
-                                strokeWidth = 1.8.dp,
-                                modifier = Modifier.size(14.dp)
-                            )
-                        } else {
-                            Icon(Icons.Rounded.AutoAwesome, null, tint = Color(0xFFFF8CA2), modifier = Modifier.size(15.dp))
-                        }
-                        Text(
-                            if (isVerifyingAi) "Verifying…" else "AI Fix Details",
-                            color = Color.White,
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.SemiBold
+                    if (isVerifyingAi) {
+                        CircularProgressIndicator(
+                            color = Color(0xFF9B72CB),
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(15.dp)
                         )
+                    } else {
+                        com.applemusicoffline.app.ui.components.GeminiSparkleMark(modifier = Modifier.size(18.dp))
                     }
                 }
-                Text(
-                    "Fixes lyric / wrong titles using movie info",
-                    color = AppleTextSecondary.copy(alpha = 0.8f),
-                    fontSize = 11.5.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
+                IconButton(onClick = {
+                    GlobalMusicClient.copyToClipboard(context, "Telegram Query", finalMessage)
+                    Toast.makeText(context, "Copied: $finalMessage", Toast.LENGTH_SHORT).show()
+                }) {
+                    Icon(Icons.Rounded.ContentCopy, "Copy", tint = Color.White, modifier = Modifier.size(18.dp))
+                }
             }
             aiNote?.let { note ->
                 Text(note, color = Color(0xFF9BE7B8), fontSize = 11.5.sp, lineHeight = 16.sp)

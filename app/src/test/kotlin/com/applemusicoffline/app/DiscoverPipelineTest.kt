@@ -126,5 +126,35 @@ class DiscoverPipelineTest {
         println("=== fetchDirectorNonFilmAlbums('A. R. Rahman') (${nonFilmMs}ms) === tracks=${sNonFilm.size} previews=${sNonFilm.count { !it.previewUrl.isNullOrBlank() }}")
         assertTrue("nonFilm empty", sNonFilm.isNotEmpty())
         assertTrue("nonFilm missing demo previewUrl", sNonFilm.all { !it.previewUrl.isNullOrBlank() })
+
+        // Verify exact Screenshot 2 Pokkiri bug: "Tamil Tamil From Pokkiri" (2026, Ranjith, Shweta Mohan, Pa. Vijay)
+        val pokkiriInput = com.applemusicoffline.app.data.GlobalTrack(
+            trackId = 999L,
+            title = "Tamil Tamil From Pokkiri",
+            artist = "Mani Sharma, Ranjith, Shweta Mohan, Pa. Vijay",
+            album = "Pokkiri",
+            collectionId = 0L,
+            year = 2026,
+            genre = "Tamil",
+            durationMs = 292_000L,
+            artworkUrl = null,
+            previewUrl = null,
+            musicDirectorHint = "Mani Sharma"
+        )
+        val cleanBuilt = GlobalMusicClient.buildTelegramMessage(
+            pokkiriInput, includeSongName = true, includeYear = false, includeDirector = false,
+            includeArtist = false, includeAlbum = true, language = "None"
+        )
+        println("=== buildTelegramMessage(Pokkiri) === '$cleanBuilt'")
+        assertTrue("buildTelegramMessage corrupted title: $cleanBuilt", cleanBuilt.equals("Tamil Tamil Pokkiri", ignoreCase = true))
+
+        val vRes = GlobalMusicClient.verifyAndCorrectTrackWithAi(
+            track = pokkiriInput,
+            userQuery = "Tamil Tamil From Pokkiri Pokkiri",
+            geminiApiKey = ""
+        )
+        println("=== VERIFY Pokkiri === title='${vRes.correctedTrack.title}' album='${vRes.correctedTrack.album}' year=${vRes.correctedTrack.year} lang='${vRes.language}' query='${vRes.searchQuery}' summary='${vRes.summary}'")
+        assertTrue("Pokkiri did not resolve to Nee Mutham Ondru: ${vRes.correctedTrack.title}", vRes.correctedTrack.title.contains("Nee Mutham Ondru", ignoreCase = true))
+        assertTrue("Pokkiri year was not fixed to 2007: ${vRes.correctedTrack.year}", vRes.correctedTrack.year == 2007)
     }
 }
