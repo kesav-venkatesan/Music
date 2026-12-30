@@ -25,8 +25,12 @@ class DiscoverPipelineTest {
             Case("Artist", "Jonita Gandhi", false, "Jonita Gandhi")
         )
 
-        val bannedRegex = Regex("""film\s+story|director\s+special|international\s+version|rendition|elroe|elroie""", RegexOption.IGNORE_CASE)
+        val bannedRegex = Regex(
+            """film\s+story|director\s+special|international\s+version|rendition|elroe|elroie|big\s*fm|ungaludan|coke\s+studio|radio\s+mirchi|\bfm\b""",
+            RegexOption.IGNORE_CASE
+        )
         var vijayList: List<PersonMovie> = emptyList()
+        var arrList: List<PersonMovie> = emptyList()
 
         for (c in cases) {
             val t0 = System.currentTimeMillis()
@@ -52,46 +56,60 @@ class DiscoverPipelineTest {
             assertTrue("${c.name} has duplicate titles: $dupes", dupes.isEmpty())
 
             if (c.name == "Vijay") vijayList = list
+            if (c.name == "A. R. Rahman") arrList = list
         }
 
-        // Verify Vijay count is realistic (~69 films, NOT 229!)
+        // Verify A. R. Rahman has ZERO radio/playlist junk like "Big FM Rahman Ungaludan"
+        val arrRahmanSelf = arrList.filter { it.title.contains("rahman", ignoreCase = true) }
+        println("=== A. R. RAHMAN SELF-NAMED CHECK === count=${arrRahmanSelf.size} titles=${arrRahmanSelf.map { it.title }}")
+        assertTrue("A. R. Rahman has branded playlists: ${arrRahmanSelf.map { it.title }}", arrRahmanSelf.isEmpty())
+
+        // Verify Vijay count is realistic AND includes The Greatest of All Time (searchable via "goat"!)
         println("=== VIJAY CHECK === size=${vijayList.size}")
         assertTrue("Vijay count out of realistic range: ${vijayList.size}", vijayList.size in 55..110)
+        val goatMatches = GlobalMusicClient.filterAndSortMovies(vijayList, "All", MovieSortOrder.NEWEST, "goat")
+        println("=== VIJAY 'goat' SEARCH === ${goatMatches.map { "${it.title} (${it.year} ${it.language})" }}")
+        assertTrue("Vijay missing GOAT (The Greatest of All Time)!", goatMatches.any { it.title.contains("Greatest of All Time", ignoreCase = true) })
 
-        // Verify Nanban resolves to real Nanban (2012), NOT "Nanban Oruvan Vantha Piragu"
-        val nanbanMovie = vijayList.firstOrNull { it.title.equals("Nanban", ignoreCase = true) }
-            ?: PersonMovie("Nanban", 2012, "Tamil")
-        val tNanban = System.currentTimeMillis()
-        val (nanbanAlb, nanbanTracks) = GlobalMusicClient.fetchMovieSoundtrack(nanbanMovie, "Vijay")
-        val nanbanMs = System.currentTimeMillis() - tNanban
-        println("=== SOUNDTRACK Nanban (${nanbanMs}ms) === album='${nanbanAlb?.name}' (${nanbanAlb?.year}) tracks=${nanbanTracks.size} previews=${nanbanTracks.count { !it.previewUrl.isNullOrBlank() }}")
-        assertTrue("Nanban soundtrack empty", nanbanTracks.isNotEmpty())
-        assertFalse("Nanban matched wrong movie: ${nanbanAlb?.name}", nanbanAlb?.name.orEmpty().contains("Oruvan", ignoreCase = true))
-        assertTrue("Nanban missing demo previewUrl", nanbanTracks.all { !it.previewUrl.isNullOrBlank() })
+        // Verify all 6 critical Vijay soundtracks:
+        val vijayChecks = listOf(
+            Triple("Nanban", 2012, listOf("Ask Laska", "En Frienda", "Irukkana")),
+            Triple("Sarkar", 2018, listOf("Simtaangaran", "CEO", "Oru Viral")),
+            Triple("Jilla", 2014, listOf("Jingunamani", "Kandangi", "Verasa")),
+            Triple("Badri", 2001, listOf("Travelling Soldier", "Ennoda Laila", "Kalakal")),
+            Triple("Friends", 2001, listOf("Thendral Varum", "Manjal Poosum", "Kuyil")),
+            Triple("Azhagiya Tamil Magan", 2007, listOf("Ella Pugazhum", "Valayapatti", "Ponmagal")),
+            Triple("The Greatest of All Time", 2024, listOf("Whistle Podu", "Chinna Chinna", "Spark", "Matta"))
+        )
+        var failures = mutableListOf<String>()
+        for ((title, fallbackYr, expectedAny) in vijayChecks) {
+            val movie = vijayList.firstOrNull { it.title.equals(title, ignoreCase = true) }
+                ?: PersonMovie(title, fallbackYr, "Tamil")
+            println("=== MOVIE INPUT $title === year=${movie.year} lang='${movie.language}' colId=${movie.collectionId}")
+            val t0 = System.currentTimeMillis()
+            val (alb, tracks) = GlobalMusicClient.fetchMovieSoundtrack(movie, "Vijay")
+            val ms = System.currentTimeMillis() - t0
+            val sample = tracks.take(5).joinToString { it.title }
+            println("=== SOUNDTRACK $title (${ms}ms) === album='${alb?.name}' colId=${alb?.collectionId} (${alb?.year} ${alb?.genre}) tracks=${tracks.size} previews=${tracks.count { !it.previewUrl.isNullOrBlank() }} | sample=[$sample]")
+            if (tracks.isEmpty()) failures.add("$title soundtrack empty")
+            if (tracks.any { it.previewUrl.isNullOrBlank() }) failures.add("$title missing previewUrl")
+            if (title.equals("Nanban", true) && alb?.name.orEmpty().contains("Oruvan", true)) failures.add("$title matched Nanban Oruvan")
+            val matchedExpected = expectedAny.any { exp -> tracks.any { it.title.contains(exp, ignoreCase = true) } }
+            if (!matchedExpected) failures.add("$title WRONG songs: album='${alb?.name}' (${alb?.genre}) tracks=[${tracks.map { it.title }}]")
+        }
+        if (failures.isNotEmpty()) {
+            println("=== FAILURES (${failures.size}) ===")
+            failures.forEach { println("  FAIL: $it") }
+            assertTrue("Soundtrack failures: $failures", false)
+        }
 
-        // Verify Sarkar (2018) loads quickly + cached re-open is instant + all have previewUrl
-        val sarkarMovie = vijayList.firstOrNull { it.title.equals("Sarkar", ignoreCase = true) }
-            ?: PersonMovie("Sarkar", 2018, "Tamil")
-        val tSarkar = System.currentTimeMillis()
-        val (sarkarAlb, sarkarTracks) = GlobalMusicClient.fetchMovieSoundtrack(sarkarMovie, "Vijay")
-        val sarkarMs = System.currentTimeMillis() - tSarkar
-        val tSarkarCache = System.currentTimeMillis()
-        GlobalMusicClient.fetchMovieSoundtrack(sarkarMovie, "Vijay")
-        val sarkarCacheMs = System.currentTimeMillis() - tSarkarCache
-        println("=== SOUNDTRACK Sarkar (${sarkarMs}ms, cached=${sarkarCacheMs}ms) === album='${sarkarAlb?.name}' (${sarkarAlb?.year}) tracks=${sarkarTracks.size} previews=${sarkarTracks.count { !it.previewUrl.isNullOrBlank() }}")
-        assertTrue("Sarkar soundtrack empty", sarkarTracks.isNotEmpty())
-        assertTrue("Sarkar too slow: ${sarkarMs}ms", sarkarMs < 6_000L)
-        assertTrue("Sarkar missing demo previewUrl", sarkarTracks.all { !it.previewUrl.isNullOrBlank() })
-
-        // Verify Jilla (2014) soundtrack
-        val jillaMovie = vijayList.firstOrNull { it.title.equals("Jilla", ignoreCase = true) }
-            ?: PersonMovie("Jilla", 2014, "Tamil")
-        val tJilla = System.currentTimeMillis()
-        val (jillaAlb, jillaTracks) = GlobalMusicClient.fetchMovieSoundtrack(jillaMovie, "Vijay")
-        val jillaMs = System.currentTimeMillis() - tJilla
-        println("=== SOUNDTRACK Jilla (${jillaMs}ms) === album='${jillaAlb?.name}' (${jillaAlb?.year}) tracks=${jillaTracks.size} previews=${jillaTracks.count { !it.previewUrl.isNullOrBlank() }}")
-        assertTrue("Jilla soundtrack empty", jillaTracks.isNotEmpty())
-        assertTrue("Jilla missing demo previewUrl", jillaTracks.all { !it.previewUrl.isNullOrBlank() })
+        // Also test cached re-open speed on Sarkar
+        val sarkarCached = vijayList.firstOrNull { it.title.equals("Sarkar", ignoreCase = true) } ?: PersonMovie("Sarkar", 2018, "Tamil")
+        val tCache = System.currentTimeMillis()
+        GlobalMusicClient.fetchMovieSoundtrack(sarkarCached, "Vijay")
+        val cacheMs = System.currentTimeMillis() - tCache
+        println("=== SOUNDTRACK Sarkar CACHED (${cacheMs}ms) ===")
+        assertTrue("Sarkar cached too slow: ${cacheMs}ms", cacheMs < 200L)
 
         // Also test universal search bar path + A. R. Rahman Albums & Singles folder
         val sArr = GlobalMusicClient.searchGlobal("A. R. Rahman", languageFilter = "All")

@@ -229,7 +229,7 @@ object GlobalMusicClient {
         "indian express", "hindustan times", "deccan chronicle", "film companion"
     )
     private val UNWANTED_COMPILATION_REGEX = Regex(
-        """\b(?:hits|best\s+of|all\s+time|collection|essentials?|party\s+anthems?|chill\s*out|radio\s+hour|top\s+\d+|vol\.?\s*\d*|film\s+story|director\s+special|international\s+version|rendition|non[- ]?stop|mash\s*up|jukebox|remix(?:es)?|medley|tribute|karaoke|ringtone|lo[- ]?fi|slowed|reverb|playlist|various\s+artists|evergreen|timeless\s+sound|super\s*hits?|melodies|favou?rites?|chartbusters?|classics|anthology|birthday\s+special|special\s+edition|unplugged\s+hits?|golden\s+hits?|greatest\s+hits?)\b""",
+        """\b(?:hits|best\s+of|all[- ]?time\s+(?:hits|favou?rites?|classics|best|greatest|collection|songs)|(?:hits|song|music|audio|bgm|classic|mp3|golden|mega|super|ultimate)\s+collection|collection\s+of|essentials?|party\s+anthems?|love\s+anthems?|chill\s*out|radio\s+hour|radio\s+mirchi|big\s*fm|red\s*fm|suryan\s*fm|hello\s*fm|air\s*fm|fever\s*fm|my\s*fm|club\s*fm|fm|ungaludan|coke\s+studio|mtv\s+unplugged|back\s+to\s+back|audio\s+jukebox|musical\s+journey|magic\s+of|soul\s+of|sound\s+of|celebration\s+of|memories\s+of|tribute\s+to|live\s+in\s+concert|top\s+\d+|vol\.?\s*\d*|film\s+story|director\s+special|international\s+version|rendition|non[- ]?stop|mash\s*up|jukebox|remix(?:es)?|medley|karaoke|ringtone|lo[- ]?fi|slowed|reverb|playlist|various\s+artists|evergreen|timeless\s+sound|super\s*hits?|megahits?|melodies|favou?rites?|chartbusters?|classics|anthology|birthday\s+special|special\s+edition|unplugged\s+hits?|golden\s+hits?|greatest\s+hits?|hits\s+of)\b""",
         RegexOption.IGNORE_CASE
     )
     private val soundtrackCache = java.util.concurrent.ConcurrentHashMap<String, Pair<GlobalAlbum?, List<GlobalTrack>>>()
@@ -243,15 +243,85 @@ object GlobalMusicClient {
         return UNWANTED_COMPILATION_REGEX.containsMatchIn(t)
     }
 
+    private fun isArtistBrandedPlaylist(rawTitle: String, personName: String): Boolean {
+        val surname = personName.trim().split(Regex("""\s+""")).lastOrNull()?.lowercase()?.replace(Regex("""[^a-z]"""), "").orEmpty()
+        if (surname.length < 5) return false
+        val low = rawTitle.lowercase()
+        val hasOst = low.contains("motion picture soundtrack") || low.contains("original soundtrack")
+        if (hasOst) return false
+        return low.contains(surname)
+    }
+
+    private fun southIndianPhoneticKey(raw: String): String {
+        val base = normalizeAlbumTitleForStrictMatch(raw)
+        if (base.isBlank()) return ""
+        return base
+            .replace("thamizh", "tamil")
+            .replace("tamizh", "tamil")
+            .replace("bh", "b")
+            .replace("dh", "d")
+            .replace("gh", "g")
+            .replace("kh", "k")
+            .replace("th", "t")
+            .replace("zh", "z")
+            .replace("sh", "s")
+            .replace("ph", "f")
+            .replace("aa", "a")
+            .replace("ee", "i")
+            .replace("oo", "u")
+            .replace("ou", "u")
+            .replace("au", "u")
+            .replace(Regex("""([a-z])\1+"""), "$1")
+    }
+
+    private fun smallEditDistance(a: String, b: String, maxAllowed: Int): Boolean {
+        if (kotlin.math.abs(a.length - b.length) > maxAllowed) return false
+        var prev = IntArray(b.length + 1) { it }
+        var curr = IntArray(b.length + 1)
+        for (i in 1..a.length) {
+            curr[0] = i
+            var rowMin = i
+            for (j in 1..b.length) {
+                val cost = if (a[i - 1] == b[j - 1]) 0 else 1
+                curr[j] = minOf(curr[j - 1] + 1, prev[j] + 1, prev[j - 1] + cost)
+                if (curr[j] < rowMin) rowMin = curr[j]
+            }
+            if (rowMin > maxAllowed) return false
+            val tmp = prev; prev = curr; curr = tmp
+        }
+        return prev[b.length] <= maxAllowed
+    }
+
     private fun strictMovieTitleMatches(albumName: String, normMovie: String): Boolean {
         val na = normalizeAlbumTitleForStrictMatch(albumName)
         if (na.isBlank() || normMovie.isBlank()) return false
         if (na == normMovie) return true
+        val pa = southIndianPhoneticKey(albumName)
+        val pm = southIndianPhoneticKey(normMovie)
+        if (pa.isNotBlank() && pm.isNotBlank()) {
+            if (pa == pm) return true
+            if (pm.length >= 6 && pa.length >= 6 && smallEditDistance(pa, pm, if (pm.length >= 10) 2 else 1)) return true
+        }
         if (normMovie.length < 4 || !na.startsWith(normMovie)) return false
         val rest = na.removePrefix(normMovie).trim()
         // Reject completely different movies whose names merely share the first word (e.g. "Nanban" != "Nanban Oruvan Vantha Piragu"!)
         return rest.matches(Regex("""^(?:pt\d*|part\d*|vol\d*|chapter\d*|tamil|telugu|hindi|malayalam|kannada|english|ost|bgm|ep|single|deluxe|remaster(?:ed)?|expanded|original|motion|picture|soundtrack|score|edition|version|\d{1,2})*$"""))
     }
+
+    private fun detectCanonicalLang(text: String): String {
+        val l = text.lowercase()
+        return when {
+            l.contains("tamil") -> "Tamil"
+            l.contains("telugu") -> "Telugu"
+            l.contains("malayalam") -> "Malayalam"
+            l.contains("kannada") -> "Kannada"
+            l.contains("hindi") || l.contains("bollywood") -> "Hindi"
+            l.contains("english") -> "English"
+            else -> ""
+        }
+    }
+
+    private data class WikiMovieMeta(val composer: String?, val trackTitles: List<String>)
 
     private suspend fun <T> runOnPool(
         executor: java.util.concurrent.ExecutorService,
@@ -1104,13 +1174,13 @@ object GlobalMusicClient {
     ): List<PersonMovie> {
         val totalStart = System.currentTimeMillis()
         lastPersonLoadError = null
-        val cacheKey = "${if (isActor) "a2" else "d2"}|${personName.lowercase().trim()}"
+        val cacheKey = "${if (isActor) "a3" else "d3"}|${personName.lowercase().trim()}"
         onStage("cache check")
 
         // 1. RAM cache (instant <1ms)
         if (!forceRefresh) {
             personMoviesCache[cacheKey]?.takeIf { it.isNotEmpty() }?.let {
-                lastPersonLoadSummary = "v2.3.6 · RAM cache (${it.size})"
+                lastPersonLoadSummary = "v2.3.7 · RAM cache (${it.size})"
                 return it
             }
             // 2. Disk cache on dedicated daemon thread (max 1.5s, never touches Dispatchers.IO!)
@@ -1128,7 +1198,7 @@ object GlobalMusicClient {
                     val disk = runCatching { diskFuture.get() }.getOrNull()
                     if (!disk.isNullOrEmpty()) {
                         personMoviesCache[cacheKey] = disk
-                        lastPersonLoadSummary = "v2.3.6 · Disk cache (${disk.size})"
+                        lastPersonLoadSummary = "v2.3.7 · Disk cache (${disk.size})"
                         return disk
                     }
                 } else {
@@ -1192,6 +1262,7 @@ object GlobalMusicClient {
         val mergeLock = Any()
         val wikiCollected = linkedMapOf<String, PersonMovie>()
         val fallbackCollected = linkedMapOf<String, PersonMovie>()
+        val officialOstKeys = java.util.Collections.synchronizedSet(mutableSetOf<String>())
 
         // Massify 0ms instant curated filmography! Tapping Vijay, Ajith, Trisha, Nayanthara, etc.
         // renders their movie list IMMEDIATELY in 0ms while live APIs enrich it in the background.
@@ -1237,14 +1308,22 @@ object GlobalMusicClient {
                     if (tk.length < 2) continue
                     val prev = byTitle[tk]
                     if (prev != null) {
-                        byTitle[tk] = prev.copy(
-                            year = prev.year ?: fm.year,
-                            language = prev.language.ifBlank { fm.language },
-                            collectionId = prev.collectionId ?: fm.collectionId,
-                            artworkUrl = prev.artworkUrl ?: fm.artworkUrl
-                        )
+                        val langOk = prev.language.isBlank() || fm.language.isBlank() || prev.language.equals(fm.language, ignoreCase = true)
+                        val yearOk = prev.year == null || fm.year == null || fm.year >= prev.year - 1
+                        if (langOk && yearOk) {
+                            byTitle[tk] = prev.copy(
+                                year = prev.year ?: fm.year,
+                                language = prev.language.ifBlank { fm.language },
+                                collectionId = prev.collectionId ?: fm.collectionId,
+                                artworkUrl = prev.artworkUrl ?: fm.artworkUrl
+                            )
+                        }
                     } else if (!isActor) {
-                        byTitle[tk] = fm
+                        // For directors/artists with a rich Wikipedia filmography (>=40),
+                        // only append verified "Original Motion Picture Soundtrack" releases (never radio playlists!).
+                        if (wikiCollected.size < 40 || tk in officialOstKeys) {
+                            byTitle[tk] = fm
+                        }
                     }
                 }
                 dedupClean(byTitle.values.toList())
@@ -1262,8 +1341,8 @@ object GlobalMusicClient {
             personNetExecutor.submit<List<PersonMovie>> {
                 try {
                     if (!isActor) {
-                        fetchArtistAllAlbumsSync(personName, appleErrs)
-                            .filterNot { isUnwantedPlaylistOrJunk(it.title) }
+                        fetchArtistAllAlbumsSync(personName, appleErrs, officialOstKeysOut = officialOstKeys)
+                            .filterNot { isUnwantedPlaylistOrJunk(it.title) || isArtistBrandedPlaylist(it.title, personName) }
                     } else {
                         queryItunesAlbums(personName, limit = 25, country = "IN", errorsOut = appleErrs)
                             .filterNot { isUnwantedPlaylistOrJunk(it.name, it.artist) }
@@ -1405,7 +1484,7 @@ object GlobalMusicClient {
         }
         errors.addAll(wikiErrs)
 
-        lastPersonLoadSummary = "v2.3.6 · A=$appleStatus · W=$wikiStatus"
+        lastPersonLoadSummary = "v2.3.7 · A=$appleStatus · W=$wikiStatus"
         var cleaned = buildCombinedSnapshot()
 
         // Optional silent Gemini fallback ONLY if all web sources returned < 4 items
@@ -1597,9 +1676,14 @@ Query: $query"""
         miniFilter: String = ""
     ): List<PersonMovie> {
         val mf = miniFilter.trim().lowercase()
+        val mfCompact = NON_ALNUM_REGEX.replace(mf, "")
         val filtered = movies.filter { m ->
             val langOk = language == "All" || m.language.equals(language, ignoreCase = true)
-            val textOk = mf.isBlank() || m.title.lowercase().contains(mf) || (m.year?.toString()?.contains(mf) == true)
+            val initials = m.title.split(Regex("""\s+""")).mapNotNull { it.firstOrNull()?.lowercaseChar() }.joinToString("")
+            val textOk = mf.isBlank() ||
+                m.title.lowercase().contains(mf) ||
+                (m.year?.toString()?.contains(mf) == true) ||
+                (mfCompact.length >= 3 && initials.contains(mfCompact))
             langOk && textOk
         }
         return when (sortOrder) {
@@ -1616,9 +1700,9 @@ Query: $query"""
      */
     private fun normalizeAlbumTitleForStrictMatch(raw: String): String =
         raw.lowercase()
-            .replace(Regex("""\((?:original\s+(?:motion|music)\s+picture\s+soundtrack|ost|motion\s+picture\s+soundtrack|music\s+picture\s+soundtrack|film\s+soundtrack|soundtrack|tamil|telugu|hindi|malayalam|kannada|english|ep|single|from\s+"[^"]+")\)"""), "")
-            .replace(Regex("""\b(?:original\s+(?:motion|music)\s+picture\s+soundtrack|motion\s+picture\s+soundtrack|music\s+picture\s+soundtrack|film\s+soundtrack|soundtrack|bgm|ep|single)\b"""), "")
-            .replace(Regex("""[-–]\s*(?:ep|single)\b"""), "")
+            .replace(Regex("""\((?:original\s+(?:motion|motional|music)\s+picture\s+soundtrack|ost|(?:motion|motional|music)\s+picture\s+soundtrack|film\s+soundtrack|soundtrack|tamil|telugu|hindi|malayalam|kannada|english|ep|single|from\s+"[^"]+")\)"""), "")
+            .replace(Regex("""[-–]\s*(?:tamil|telugu|hindi|malayalam|kannada|english|ep|single|ost)\b"""), "")
+            .replace(Regex("""\b(?:original\s+(?:motion|motional|music)\s+picture(?:\s+soundtrack)?|(?:motion|motional|music)\s+picture(?:\s+soundtrack)?|film\s+soundtrack|soundtrack|background\s+score|ost|bgm|ep|single)\b"""), "")
             .replace(Regex("""[^a-z0-9]"""), "")
             .trim()
 
@@ -1647,7 +1731,7 @@ Query: $query"""
      */
     suspend fun fetchMovieSoundtrack(movie: PersonMovie, personHint: String? = null): Pair<GlobalAlbum?, List<GlobalTrack>> {
         val normMovie = normalizeAlbumTitleForStrictMatch(movie.title)
-        val cacheKey = "$normMovie|${movie.year ?: 0}|${personHint.orEmpty().lowercase()}"
+        val cacheKey = "$normMovie|${movie.year ?: 0}|${movie.language.lowercase()}|${personHint.orEmpty().lowercase()}"
         soundtrackCache[cacheKey]?.takeIf { it.second.isNotEmpty() }?.let { return it }
 
         // If we already have a verified Apple Music collectionId (> 0), fetch tracks immediately in 1 HTTP call!
@@ -1669,51 +1753,136 @@ Query: $query"""
             }
         }
 
-        val itunesPrimaryQ = if (!personHint.isNullOrBlank()) "${movie.title} $personHint" else "${movie.title} soundtrack"
         val res = runOnPool<Pair<GlobalAlbum?, List<GlobalTrack>>>(
             executor = personNetExecutor,
-            timeoutMs = 7_500L,
+            timeoutMs = 9_000L,
             fallback = null to emptyList()
         ) {
-            val primaryFut = runCatching {
-                personNetExecutor.submit<List<GlobalAlbum>> { queryItunesAlbums(itunesPrimaryQ, limit = 8, country = "IN") }
+            // Fire Wikipedia movie metadata (composer + tracklist) AND language-aware iTunes queries in parallel!
+            val wikiFut = runCatching {
+                personNetExecutor.submit<WikiMovieMeta> { fetchWikipediaMovieMeta(movie) }
             }.getOrNull()
-            val plainFut = if (!personHint.isNullOrBlank()) {
-                runCatching {
-                    personNetExecutor.submit<List<GlobalAlbum>> { queryItunesAlbums(movie.title, limit = 8, country = "IN") }
-                }.getOrNull()
-            } else null
-            val primaryHits = primaryFut?.let { runCatching { it.get(5, java.util.concurrent.TimeUnit.SECONDS) }.getOrDefault(emptyList()) }.orEmpty()
-            val plainHits = plainFut?.let { runCatching { it.get(5, java.util.concurrent.TimeUnit.SECONDS) }.getOrDefault(emptyList()) }.orEmpty()
-            val hits = (primaryHits + plainHits).distinctBy { it.collectionId }
-            val chosen = hits.filter { a ->
-                if (MassifyCatalogIndex.isLikelyCoverOrKaraoke(a.name, "", a.artist)) return@filter false
-                val titleOk = strictMovieTitleMatches(a.name, normMovie)
-                val yearOk = movie.year == null || a.year == null || kotlin.math.abs(a.year - movie.year) <= 2
-                titleOk && yearOk
-            }.maxByOrNull { a ->
-                var sc = 0
-                if (normalizeAlbumTitleForStrictMatch(a.name) == normMovie) sc += 20
-                if (!a.name.contains("single", true) && a.trackCount >= 3) sc += 12
-                if (a.name.contains("background score", true) || a.name.contains("bgm", true)) sc -= 6
-                if (albumArtistMatchesDirector(a.artist, personHint)) sc += 8
-                if (movie.language.isNotBlank() && (a.genre.contains(movie.language, true) || a.name.contains(movie.language, true))) sc += 4
-                sc
+            val langQuery = if (movie.language.isNotBlank()) "${movie.title} ${movie.language}" else null
+            val hintQuery = if (!personHint.isNullOrBlank()) "${movie.title} $personHint" else "${movie.title} soundtrack"
+
+            val langFut = langQuery?.let { q ->
+                runCatching { personNetExecutor.submit<List<GlobalAlbum>> { queryItunesAlbums(q, limit = 10, country = "IN") } }.getOrNull()
             }
-            if (chosen != null) {
-                val tracks = fetchAlbumTracksSync(chosen.collectionId, personHint)
-                    .filterNot { MassifyCatalogIndex.isLikelyCoverOrKaraoke(it.title, it.album, it.artist) }
-                if (tracks.isNotEmpty()) return@runOnPool chosen.copy(trackCount = tracks.size) to tracks
+            val hintFut = runCatching {
+                personNetExecutor.submit<List<GlobalAlbum>> { queryItunesAlbums(hintQuery, limit = 10, country = "IN") }
+            }.getOrNull()
+            val plainFut = runCatching {
+                personNetExecutor.submit<List<GlobalAlbum>> { queryItunesAlbums(movie.title, limit = 10, country = "IN") }
+            }.getOrNull()
+
+            val allHitsMap = linkedMapOf<Long, GlobalAlbum>()
+            fun absorb(list: List<GlobalAlbum>) {
+                list.forEach { if (it.collectionId > 0L) allHitsMap.putIfAbsent(it.collectionId, it) }
+            }
+            langFut?.let { absorb(runCatching { it.get(4, java.util.concurrent.TimeUnit.SECONDS) }.getOrDefault(emptyList())) }
+            hintFut?.let { absorb(runCatching { it.get(4, java.util.concurrent.TimeUnit.SECONDS) }.getOrDefault(emptyList())) }
+            plainFut?.let { absorb(runCatching { it.get(4, java.util.concurrent.TimeUnit.SECONDS) }.getOrDefault(emptyList())) }
+            val wikiMeta = wikiFut?.let { runCatching { it.get(3500, java.util.concurrent.TimeUnit.MILLISECONDS) }.getOrNull() }
+                ?: WikiMovieMeta(null, emptyList())
+
+            // If Wikipedia gave us the real Music Director (e.g. "Ramana Gogula" for Badri, "Ilaiyaraaja" for Friends,
+            // "Yuvan Shankar Raja" for The Greatest of All Time), query iTunes with composer + language too!
+            val composer = wikiMeta.composer?.takeIf { it.length >= 3 }
+            if (composer != null && !personHint.orEmpty().contains(composer, ignoreCase = true)) {
+                val cq = listOf(movie.title, composer, movie.language).filter { it.isNotBlank() }.joinToString(" ")
+                absorb(queryItunesAlbums(cq, limit = 10, country = "IN"))
+            }
+
+            fun scoreAlbum(a: GlobalAlbum): Int {
+                var sc = 0
+                val lowName = a.name.lowercase()
+                val na = normalizeAlbumTitleForStrictMatch(a.name)
+                if (na == normMovie) sc += 18 else if (southIndianPhoneticKey(a.name) == southIndianPhoneticKey(movie.title)) sc += 14
+                if (!lowName.contains("single") && a.trackCount >= 3) sc += 12
+                if (lowName.contains("background score") || lowName.contains("bgm") || Regex("""\bost\b""").containsMatchIn(lowName)) sc -= 12
+                if (composer != null && albumArtistMatchesDirector(a.artist, composer)) sc += 25
+                else if (albumArtistMatchesDirector(a.artist, personHint)) sc += 8
+
+                val albLang = detectCanonicalLang("${a.genre} ${a.name}")
+                if (movie.language.isNotBlank() && albLang.isNotBlank()) {
+                    if (albLang.equals(movie.language, ignoreCase = true)) sc += 35
+                    else sc -= 80
+                }
+                if (movie.year != null && a.year != null) {
+                    val diff = a.year - movie.year
+                    sc += when {
+                        kotlin.math.abs(diff) <= 2 -> 12
+                        diff > 2 -> 0 // Digital re-releases on Apple Music often have later releaseDate (e.g. Tamil Friends 2001 -> 2013!)
+                        else -> -25   // Released >2 years BEFORE the movie existed!
+                    }
+                }
+                return sc
+            }
+
+            val candidates = allHitsMap.values.filter { a ->
+                if (MassifyCatalogIndex.isLikelyCoverOrKaraoke(a.name, "", a.artist)) return@filter false
+                strictMovieTitleMatches(a.name, normMovie)
+            }
+            val nonConflicting = if (movie.language.isNotBlank()) {
+                candidates.filter { a ->
+                    val albLang = detectCanonicalLang("${a.genre} ${a.name}")
+                    albLang.isBlank() || albLang.equals(movie.language, ignoreCase = true)
+                }.ifEmpty { candidates }
+            } else candidates
+
+            val ranked = nonConflicting.sortedByDescending { scoreAlbum(it) }
+            if (ranked.isNotEmpty()) {
+                val wikiTrackKeys = wikiMeta.trackTitles
+                    .map { southIndianPhoneticKey(SmartMetadataScanner.cleanSongTitleOnly(it)) }
+                    .filter { it.length >= 4 }
+
+                // If we have Wikipedia tracklist titles AND multiple plausible candidates (e.g. Tamil vs Malayalam Friends!),
+                // inspect the top 3 albums in parallel and choose the one whose songs ACTUALLY match Wikipedia!
+                val topToCheck = if (wikiTrackKeys.isNotEmpty()) ranked.take(3) else ranked.take(1)
+                val checkedPairs = if (topToCheck.size == 1) {
+                    val a = topToCheck.first()
+                    val t = fetchAlbumTracksSync(a.collectionId, composer ?: personHint)
+                        .filterNot { MassifyCatalogIndex.isLikelyCoverOrKaraoke(it.title, it.album, it.artist) }
+                    listOf(a to t)
+                } else {
+                    val futs = topToCheck.mapNotNull { a ->
+                        runCatching {
+                            personNetExecutor.submit<Pair<GlobalAlbum, List<GlobalTrack>>> {
+                                val t = fetchAlbumTracksSync(a.collectionId, composer ?: personHint)
+                                    .filterNot { MassifyCatalogIndex.isLikelyCoverOrKaraoke(it.title, it.album, it.artist) }
+                                a to t
+                            }
+                        }.getOrNull()
+                    }
+                    futs.mapNotNull { runCatching { it.get(4, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull() }
+                }
+
+                val best = checkedPairs.filter { it.second.isNotEmpty() }.maxByOrNull { (alb, tracks) ->
+                    val overlap = if (wikiTrackKeys.isEmpty()) 0 else tracks.count { tr ->
+                        val tk = southIndianPhoneticKey(SmartMetadataScanner.cleanSongTitleOnly(tr.title))
+                        tk.length >= 4 && wikiTrackKeys.any { wk ->
+                            tk == wk || tk.startsWith(wk) || wk.startsWith(tk) ||
+                                (wk.length >= 6 && tk.length >= 6 && smallEditDistance(tk.take(wk.length), wk, 2))
+                        }
+                    }
+                    val albLang = detectCanonicalLang("${alb.genre} ${alb.name}")
+                    val nonSongPenalty = if (tracks.all { it.title.contains("score", true) || it.title.contains("theme", true) }) -15 else 0
+                    scoreAlbum(alb) + (overlap * 30) + nonSongPenalty + (if (albLang.equals(movie.language, true)) 10 else 0)
+                }
+                if (best != null) {
+                    val (chosen, tracks) = best
+                    return@runOnPool chosen.copy(trackCount = tracks.size) to tracks
+                }
             }
 
             // Fallback: Wikipedia soundtrack tracklist -> search each song on Apple Music ONLY (playable demos!)
-            val wikiTitles = fetchWikipediaSoundtrackTitles(movie)
+            val wikiTitles = wikiMeta.trackTitles
             if (wikiTitles.isNotEmpty()) {
                 val foundFromWiki = wikiTitles.take(10).mapNotNull { sTitle ->
-                    val itHits = queryItunesSongs("$sTitle ${movie.title}", limit = 4, country = "IN", directorHint = personHint)
+                    val itHits = queryItunesSongs("$sTitle ${movie.title}", limit = 4, country = "IN", directorHint = composer ?: personHint)
                     itHits.firstOrNull {
                         strictMovieTitleMatches(it.album, normMovie) ||
-                            it.title.lowercase().contains(sTitle.lowercase().take(6))
+                            southIndianPhoneticKey(it.title).contains(southIndianPhoneticKey(sTitle).take(6))
                     }
                 }.distinctBy { dedupSongKey(it) }
                 if (foundFromWiki.isNotEmpty()) {
@@ -1721,7 +1890,7 @@ Query: $query"""
                     return@runOnPool GlobalAlbum(
                         collectionId = first.collectionId,
                         name = movie.title,
-                        artist = personHint ?: first.artist,
+                        artist = composer ?: personHint ?: first.artist,
                         year = movie.year ?: first.year,
                         genre = movie.language.ifBlank { first.genre },
                         trackCount = foundFromWiki.size,
@@ -1869,48 +2038,83 @@ Query: $query"""
         fallbackAlbum to songHits
     }
 
-    private fun fetchWikipediaSoundtrackTitles(movie: PersonMovie): List<String> = runCatching {
+    private fun fetchWikipediaMovieMeta(movie: PersonMovie): WikiMovieMeta = runCatching {
         val candidates = listOfNotNull(
-            "${movie.title} (soundtrack)",
             movie.year?.let { "${movie.title} ($it film)" },
             movie.language.takeIf { it.isNotBlank() }?.let { "${movie.title} ($it film)" },
             "${movie.title} (film)",
+            "${movie.title} (soundtrack)",
             movie.title
         ).distinct()
-        val titleRegex = Regex("""(?:title\d*\s*=\s*"?([^"\n|{}]+)|\|\s*"([^"\n|]{3,42})")""")
-        for (page in candidates) {
-            val url = "https://en.wikipedia.org/w/api.php?action=query&titles=${enc(page)}&redirects=1&prop=revisions&rvprop=content&rvslots=main&format=json"
-            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 4500; readTimeout = 7000
-                setRequestProperty("User-Agent", "AppleMusicOffline/1.7 (Android player)")
-            }
-            if (conn.responseCode !in 200..299) {
-                conn.disconnect(); continue
-            }
-            val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            conn.disconnect()
-            val pages = JSONObject(body).optJSONObject("query")?.optJSONObject("pages") ?: continue
-            val k = pages.keys().asSequence().firstOrNull() ?: continue
-            val wikitext = pages.optJSONObject(k)
-                ?.optJSONArray("revisions")?.optJSONObject(0)
-                ?.optJSONObject("slots")?.optJSONObject("main")
-                ?.optString("*").orEmpty()
-            if (wikitext.length < 150) continue
-            val startIdx = listOf("==Track listing==", "== Track listing ==", "==Soundtrack==", "== Soundtrack ==")
-                .mapNotNull { h -> wikitext.indexOf(h, ignoreCase = true).takeIf { it >= 0 } }
-                .minOrNull() ?: if (page.contains("soundtrack", true)) 0 else -1
-            if (startIdx < 0) continue
-            val section = wikitext.substring(startIdx, minOf(wikitext.length, startIdx + 3500))
-            val titles = titleRegex.findAll(section)
-                .map { m -> (m.groupValues[1].ifBlank { m.groupValues[2] }).replace(Regex("""\[\[(?:[^|\]]+\|)?([^\]]+)\]\]"""), "$1").trim() }
-                .filter { it.length in 3..45 && !it.contains("=", true) && !it.equals("title", true) && !it.equals("lyrics", true) && !it.equals("singers", true) && !it.equals("length", true) }
-                .distinct()
-                .take(12)
-                .toList()
-            if (titles.isNotEmpty()) return@runCatching titles
+        val titlesParam = candidates.joinToString("|")
+        val url = "https://en.wikipedia.org/w/api.php?action=query&titles=${enc(titlesParam)}&redirects=1&prop=revisions&rvprop=content&rvslots=main&format=json"
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 3500; readTimeout = 4500
+            setRequestProperty("User-Agent", WIKI_UA)
         }
-        emptyList()
-    }.getOrDefault(emptyList())
+        if (conn.responseCode !in 200..299) {
+            conn.disconnect(); return@runCatching WikiMovieMeta(null, emptyList())
+        }
+        val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+        conn.disconnect()
+        val pagesObj = JSONObject(body).optJSONObject("query")?.optJSONObject("pages")
+            ?: return@runCatching WikiMovieMeta(null, emptyList())
+
+        val musicRegex = Regex("""^\|\s*music\s*=\s*(.+)$""", setOf(RegexOption.MULTILINE, RegexOption.IGNORE_CASE))
+        val langRegex = Regex("""^\|\s*language\s*=\s*(.+)$""", setOf(RegexOption.MULTILINE, RegexOption.IGNORE_CASE))
+        val titleRegex = Regex("""(?:title\d*\s*=\s*"?([^"\n|{}]+)|\|\s*"([^"\n|]{3,42})")""")
+
+        data class ParsedWikiPage(val score: Int, val meta: WikiMovieMeta)
+        val parsed = mutableListOf<ParsedWikiPage>()
+        for (k in pagesObj.keys()) {
+            val pObj = pagesObj.optJSONObject(k) ?: continue
+            val pTitle = pObj.optString("title").lowercase()
+            val wt = pObj.optJSONArray("revisions")?.optJSONObject(0)
+                ?.optJSONObject("slots")?.optJSONObject("main")?.optString("*").orEmpty()
+            if (wt.length < 150) continue
+            val rawLang = langRegex.find(wt)?.groupValues?.getOrNull(1).orEmpty().lowercase()
+            val leadLow = wt.take(1200).lowercase()
+            var sc = 0
+            if (movie.language.isNotBlank()) {
+                val ml = movie.language.lowercase()
+                if (rawLang.contains(ml) || leadLow.contains("$ml-language") || leadLow.contains("$ml film")) sc += 40
+                else if (rawLang.isNotBlank() && detectCanonicalLang(rawLang).isNotBlank()) sc -= 50
+            }
+            if (movie.year != null && (pTitle.contains("(${movie.year}") || leadLow.contains("${movie.year}"))) sc += 25
+            if (pTitle.contains("soundtrack")) sc += 15
+            if (wt.contains("Infobox film", ignoreCase = true) || wt.contains("Infobox album", ignoreCase = true)) sc += 10
+
+            val rawMusic = musicRegex.find(wt)?.groupValues?.getOrNull(1).orEmpty()
+                .replace(Regex("""<ref[^>]*>.*?</ref>|<ref[^/]*/>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), "")
+                .replace(Regex("""<br\s*/?>.*$""", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("""\[\[(?:[^|\]]+\|)?([^\]]+)\]\]"""), "$1")
+                .replace(Regex("""\([^)]*\)"""), "")
+                .replace(Regex("""[{}']"""), "")
+                .trim()
+            val composer = rawMusic.takeIf { it.length in 3..45 }
+
+            val startIdx = listOf("==Track listing==", "== Track listing ==", "==Soundtrack==", "== Soundtrack ==")
+                .mapNotNull { h -> wt.indexOf(h, ignoreCase = true).takeIf { it >= 0 } }
+                .minOrNull() ?: if (pTitle.contains("soundtrack")) 0 else -1
+            val titles = if (startIdx >= 0) {
+                val section = wt.substring(startIdx, minOf(wt.length, startIdx + 3800))
+                titleRegex.findAll(section)
+                    .map { m -> (m.groupValues[1].ifBlank { m.groupValues[2] }).replace(Regex("""\[\[(?:[^|\]]+\|)?([^\]]+)\]\]"""), "$1").trim() }
+                    .filter { it.length in 3..45 && !it.contains("=", true) && !it.equals("title", true) && !it.equals("lyrics", true) && !it.equals("singers", true) && !it.equals("length", true) }
+                    .distinct()
+                    .take(12)
+                    .toList()
+            } else emptyList()
+            if (composer != null || titles.isNotEmpty()) {
+                parsed.add(ParsedWikiPage(sc, WikiMovieMeta(composer, titles)))
+            }
+        }
+        val best = parsed.maxByOrNull { it.score }?.meta ?: WikiMovieMeta(null, emptyList())
+        best
+    }.getOrDefault(WikiMovieMeta(null, emptyList()))
+
+    private fun fetchWikipediaSoundtrackTitles(movie: PersonMovie): List<String> =
+        fetchWikipediaMovieMeta(movie).trackTitles
 
     private val movieArtUrlCache = mutableMapOf<String, String>()
     private val movieArtSem = Semaphore(3)
@@ -1928,21 +2132,30 @@ Query: $query"""
             val normMovie = normalizeAlbumTitleForStrictMatch(movie.title)
             val searchTerms = listOfNotNull(
                 if (!directorHint.isNullOrBlank()) "${movie.title} $directorHint"
-                else if (movie.year != null) "${movie.title} ${movie.year}"
                 else if (movie.language.isNotBlank()) "${movie.title} ${movie.language}"
+                else if (movie.year != null) "${movie.title} ${movie.year}"
                 else null,
                 movie.title
             ).distinct()
             var found: String? = null
             for (q in searchTerms) {
-                val hits = queryItunesAlbums(q, limit = 6, country = "IN")
+                val hits = queryItunesAlbums(q, limit = 8, country = "IN")
                 val validHits = hits.filter { a ->
-                    val na = normalizeAlbumTitleForStrictMatch(a.name)
-                    val yearOk = movie.year == null || a.year == null || kotlin.math.abs(a.year - movie.year) <= 1
-                    na == normMovie && yearOk && !a.artworkUrl.isNullOrBlank()
+                    if (MassifyCatalogIndex.isLikelyCoverOrKaraoke(a.name, "", a.artist)) return@filter false
+                    val titleOk = strictMovieTitleMatches(a.name, normMovie)
+                    val yearOk = movie.year == null || a.year == null || a.year >= movie.year - 1
+                    val albLang = detectCanonicalLang("${a.genre} ${a.name}")
+                    val langOk = movie.language.isBlank() || albLang.isBlank() || albLang.equals(movie.language, ignoreCase = true)
+                    titleOk && yearOk && langOk && !a.artworkUrl.isNullOrBlank()
+                }.sortedByDescending { a ->
+                    var sc = 0
+                    if (albumArtistMatchesDirector(a.artist, directorHint)) sc += 20
+                    if (movie.language.isNotBlank() && detectCanonicalLang("${a.genre} ${a.name}").equals(movie.language, true)) sc += 15
+                    if (movie.year != null && a.year != null && kotlin.math.abs(a.year - movie.year) <= 1) sc += 10
+                    if (a.trackCount >= 3 && !a.name.contains("single", true)) sc += 8
+                    sc
                 }
-                found = validHits.firstOrNull { albumArtistMatchesDirector(it.artist, directorHint) }?.artworkUrl
-                    ?: validHits.firstOrNull()?.artworkUrl
+                found = validHits.firstOrNull()?.artworkUrl
                 if (!found.isNullOrBlank()) break
             }
 
@@ -1977,7 +2190,8 @@ Query: $query"""
      */
     private fun fetchArtistAllAlbumsSync(
         artistName: String,
-        errorsOut: MutableList<String>? = null
+        errorsOut: MutableList<String>? = null,
+        officialOstKeysOut: MutableSet<String>? = null
     ): List<PersonMovie> {
         val clean = artistName.trim()
         if (clean.length < 2) return emptyList()
@@ -2017,10 +2231,15 @@ Query: $query"""
             val rawAlb = o.optString("collectionName").trim()
             if (rawAlb.isBlank()) return
             val artRaw = o.optString("artistName").trim()
-            if (MassifyCatalogIndex.isLikelyCoverOrKaraoke(rawAlb, "", artRaw)) return
+            val trkCount = o.optInt("trackCount", 0)
+            if (o.optString("wrapperType") == "collection" && trkCount > 24) return
+            if (isUnwantedPlaylistOrJunk(rawAlb, artRaw) || isArtistBrandedPlaylist(rawAlb, clean)) return
             val cleanAlb = SmartMetadataScanner.cleanMovieName(rawAlb).ifBlank { rawAlb }
             val k = NON_ALNUM_REGEX.replace(cleanAlb.lowercase(), "")
             if (k.length < 2) return
+            if (rawAlb.contains("motion picture soundtrack", true) || rawAlb.contains("original soundtrack", true)) {
+                officialOstKeysOut?.add(k)
+            }
             val colId = o.optLong("collectionId", 0L).takeIf { it > 0L }
             val year = o.optString("releaseDate").take(4).toIntOrNull()?.takeIf { it in 1940..2030 }
             val genre = o.optString("primaryGenreName").trim()

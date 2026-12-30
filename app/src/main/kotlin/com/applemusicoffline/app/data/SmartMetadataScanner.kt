@@ -384,8 +384,8 @@ object SmartMetadataScanner {
         var s = raw
             .replace(fromMovieRegex, " ")
             // Properly escaped for Android ICU4C regex engine (prevents PatternSyntaxException!)
-            .replace(Regex("""[\(\[\{]\s*(?:original\s+)?(?:motion\s+picture\s+)?(?:soundtrack|background\s+score|score|ost|full\s+album|album|movie|film|deluxe(?:\s+edition)?|remaster(?:ed)?|expanded(?:\s+edition)?|special(?:\s+edition)?|anniversary(?:\s+edition)?|bonus\s+track(?:\s+version)?|single|ep|tamil|telugu|hindi|malayalam|kannada|audio|video|original|version|\d{4}|from\s+[^\)\]\}]*)\s*[\)\]\}]""", RegexOption.IGNORE_CASE), " ")
-            .replace(Regex("""\b(?:original\s+motion\s+picture\s+soundtrack|motion\s+picture\s+soundtrack|original\s+background\s+score|background\s+score|full\s+album|deluxe\s+edition|expanded\s+edition|special\s+edition|anniversary\s+edition|bonus\s+track\s+version|remastered|soundtrack|ost)\b""", RegexOption.IGNORE_CASE), " ")
+            .replace(Regex("""[\(\[\{]\s*(?:original\s+)?(?:(?:motion|motional|music)\s+picture\s+)?(?:soundtrack|background\s+score|score|ost|full\s+album|album|movie|film|deluxe(?:\s+edition)?|remaster(?:ed)?|expanded(?:\s+edition)?|special(?:\s+edition)?|anniversary(?:\s+edition)?|bonus\s+track(?:\s+version)?|single|ep|tamil|telugu|hindi|malayalam|kannada|audio|video|original|version|\d{4}|from\s+[^\)\]\}]*)\s*[\)\]\}]""", RegexOption.IGNORE_CASE), " ")
+            .replace(Regex("""\b(?:original\s+(?:motion|motional|music)\s+picture(?:\s+soundtrack)?|(?:motion|motional|music)\s+picture(?:\s+soundtrack)?|original\s+background\s+score|background\s+score|full\s+album|deluxe\s+edition|expanded\s+edition|special\s+edition|anniversary\s+edition|bonus\s+track\s+version|remastered|soundtrack|ost)\b""", RegexOption.IGNORE_CASE), " ")
             .replace(Regex("""\s*[-–—|:]\s*(?:single|ep|full\s+album|album|ost|original(?:\s+soundtrack)?|soundtrack|tamil|telugu|hindi|malayalam|kannada|deluxe(?:\s+edition)?)\s*$""", RegexOption.IGNORE_CASE), " ")
             .replace(domainRegex, " ")
             .replace(junkTokensRegex, " ")
