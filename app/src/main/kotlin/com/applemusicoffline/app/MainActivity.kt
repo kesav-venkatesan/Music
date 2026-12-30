@@ -571,7 +571,6 @@ private fun AppleMusicOfflineApp(vm: MusicViewModel) {
                         cloudSongs = songs.filter { it.isCloudStream },
                         localSongs = songs.filter { !it.isCloudStream },
                         geminiApiKey = ui.geminiApiKey,
-                        tmdbApiKey = ui.tmdbApiKey,
                         selectedGeminiModel = ui.selectedGeminiModel,
                         isSettingsOpen = ui.showSettingsScreen,
                         resetNonce = ui.globalResetNonce,
@@ -1215,8 +1214,6 @@ private fun AppleMusicOfflineApp(vm: MusicViewModel) {
                 hasGeminiKey = ui.geminiApiKey.isNotBlank(),
                 geminiApiKey = ui.geminiApiKey,
                 onSaveGeminiApiKey = vm::saveGeminiApiKey,
-                tmdbApiKey = ui.tmdbApiKey,
-                onSaveTmdbApiKey = vm::saveTmdbApiKey,
                 onSaveConfig = vm::saveTelegramChannelConfig,
                 onSyncChannel = vm::syncTelegramChannel,
                 onOpenTelegramSongs = {

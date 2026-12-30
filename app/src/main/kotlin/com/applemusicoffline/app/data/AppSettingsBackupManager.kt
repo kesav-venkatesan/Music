@@ -70,7 +70,6 @@ object AppSettingsBackupManager {
         val fb = runCatching { FirebaseCatalogStore.loadConfig(context) }.getOrNull()
         val od = runCatching { OneDriveStore.loadAccounts(context) }.getOrNull().orEmpty()
         val gem = runCatching { SecureKeyVault.getSecret(context, sp, "gemini_api_key") }.getOrDefault("")
-        val tmdb = runCatching { SecureKeyVault.getSecret(context, sp, "tmdb_api_key") }.getOrDefault("")
         val tdId = sp.getInt("tdlib_api_id", 0)
         val tdHash = sp.getString("tdlib_api_hash", "").orEmpty()
         val cleaned = raw.filterTo(mutableSetOf()) { k ->
@@ -85,7 +84,6 @@ object AppSettingsBackupManager {
                 "firebase_url" -> fb != null && fb.databaseUrl.isNotBlank()
                 "firebase_key" -> fb != null && fb.apiKeyOrToken.isNotBlank()
                 "gemini_api_key" -> gem.isNotBlank()
-                "tmdb_api_key" -> tmdb.isNotBlank()
                 "tdlib_api_id" -> tdId > 0
                 "tdlib_api_hash" -> tdHash.isNotBlank()
                 else -> true
@@ -208,10 +206,9 @@ object AppSettingsBackupManager {
                 })
             }
 
-            if (options.includeMetadataScanner && "gemini_api_key" !in lockedKeys && "tmdb_api_key" !in lockedKeys) {
+            if (options.includeMetadataScanner && "gemini_api_key" !in lockedKeys) {
                 put("metadataScanner", JSONObject().apply {
                     put("gemini_api_key", SecureKeyVault.getSecret(context, sp, "gemini_api_key"))
-                    put("tmdb_api_key", SecureKeyVault.getSecret(context, sp, "tmdb_api_key"))
                     put("selected_gemini_model", sp.getString("selected_gemini_model", SmartMetadataScanner.MODEL_AUTO).orEmpty())
                     put("acr_host", sp.getString("acr_host", "").orEmpty())
                     put("acr_access_key", sp.getString("acr_access_key", "").orEmpty())
@@ -473,13 +470,9 @@ object AppSettingsBackupManager {
             var hasGemini = false
             root.optJSONObject("metadataScanner")?.let { msObj ->
                 val gKey = msObj.optString("gemini_api_key")
-                val tKey = msObj.optString("tmdb_api_key")
                 val model = msObj.optString("selected_gemini_model", SmartMetadataScanner.MODEL_AUTO)
                     .ifBlank { SmartMetadataScanner.MODEL_AUTO }
                 SecureKeyVault.putEncrypted(context, spEditor, "gemini_api_key", gKey)
-                if (msObj.has("tmdb_api_key")) {
-                    SecureKeyVault.putEncrypted(context, spEditor, "tmdb_api_key", tKey)
-                }
                 SecureKeyVault.putEncrypted(context, spEditor, "acr_access_key", msObj.optString("acr_access_key"))
                 SecureKeyVault.putEncrypted(context, spEditor, "acr_access_secret", msObj.optString("acr_access_secret"))
                 spEditor
@@ -488,7 +481,6 @@ object AppSettingsBackupManager {
                 spChanged = true
                 hasGemini = gKey.isNotBlank()
                 if (gKey.isNotBlank()) newlyMasked.add("gemini_api_key")
-                if (tKey.isNotBlank()) newlyMasked.add("tmdb_api_key")
                 restoredLabels.add("Metadata Scanner")
             }
 

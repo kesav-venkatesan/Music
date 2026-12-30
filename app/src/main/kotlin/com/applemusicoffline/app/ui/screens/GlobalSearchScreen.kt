@@ -215,7 +215,6 @@ fun GlobalSearchScreen(
     cloudSongs: List<Song> = emptyList(),
     localSongs: List<Song> = emptyList(),
     geminiApiKey: String = "",
-    tmdbApiKey: String = "",
     selectedGeminiModel: String = com.applemusicoffline.app.data.SmartMetadataScanner.MODEL_AUTO,
     isSettingsOpen: Boolean = false,
     resetNonce: Int = 0,
@@ -514,13 +513,7 @@ fun GlobalSearchScreen(
                 // Fallback to parallel iTunes + JioSaavn movie soundtrack search if lookup returned empty/single!
                 if (list.isEmpty()) {
                     val m = PersonMovie(album.name, album.year, album.genre)
-                    val (foundAlb, foundTracks) = GlobalMusicClient.fetchMovieSoundtrack(
-                        movie = m,
-                        personHint = album.artist.takeIf { it.isNotBlank() },
-                        preferredLanguage = selectedLanguage,
-                        tmdbApiKey = tmdbApiKey,
-                        isActorPersonHint = false
-                    )
+                    val (foundAlb, foundTracks) = GlobalMusicClient.fetchMovieSoundtrack(m, album.artist.takeIf { it.isNotBlank() })
                     if (foundAlb != null && foundTracks.isNotEmpty()) activeDetailAlbum = foundAlb
                     list = foundTracks
                 }
@@ -561,30 +554,21 @@ fun GlobalSearchScreen(
     fun openMovieFromList(movie: PersonMovie, personHint: String?) {
         activeDetailTrack = null
         activeDetailMovieRef = movie to personHint
-        val activeLang = selectedLanguage.takeIf { it != "All" } ?: movie.language
-        val locTitle = movie.displayTitleForLanguage(activeLang)
-        val locArt = movie.displayPosterForLanguage(activeLang)
         activeDetailAlbum = GlobalAlbum(
             collectionId = 0L,
-            name = locTitle,
-            artist = movie.composerName ?: if (selectedActor == null) personHint.orEmpty() else "",
+            name = movie.title,
+            artist = personHint.orEmpty(),
             year = movie.year,
-            genre = activeLang,
+            genre = movie.language,
             trackCount = 0,
-            artworkUrl = locArt
+            artworkUrl = movie.artworkUrl
         )
         activeAlbumTracks = emptyList()
         scope.launch {
             sessionState.detailListState.scrollToItem(0)
             isLoadingAlbumTracks = true
             try {
-                val (foundAlbum, foundTracks) = GlobalMusicClient.fetchMovieSoundtrack(
-                    movie = movie,
-                    personHint = personHint,
-                    preferredLanguage = selectedLanguage,
-                    tmdbApiKey = tmdbApiKey,
-                    isActorPersonHint = selectedActor != null
-                )
+                val (foundAlbum, foundTracks) = GlobalMusicClient.fetchMovieSoundtrack(movie, personHint)
                 if (foundAlbum != null) {
                     activeDetailAlbum = foundAlbum
                 }
@@ -603,13 +587,7 @@ fun GlobalSearchScreen(
             isLoadingAlbumTracks = true
             when {
                 movieRef != null -> {
-                    val (foundAlbum, foundTracks) = GlobalMusicClient.fetchMovieSoundtrack(
-                        movie = movieRef.first,
-                        personHint = movieRef.second,
-                        preferredLanguage = selectedLanguage,
-                        tmdbApiKey = tmdbApiKey,
-                        isActorPersonHint = selectedActor != null
-                    )
+                    val (foundAlbum, foundTracks) = GlobalMusicClient.fetchMovieSoundtrack(movieRef.first, movieRef.second)
                     if (foundAlbum != null) activeDetailAlbum = foundAlbum
                     activeAlbumTracks = foundTracks
                 }
@@ -621,13 +599,7 @@ fun GlobalSearchScreen(
                 }
                 detailAlb != null -> {
                     val m = PersonMovie(detailAlb.name, detailAlb.year, detailAlb.genre)
-                    val (foundAlbum, foundTracks) = GlobalMusicClient.fetchMovieSoundtrack(
-                        movie = m,
-                        personHint = detailAlb.artist.takeIf { it.isNotBlank() },
-                        preferredLanguage = selectedLanguage,
-                        tmdbApiKey = tmdbApiKey,
-                        isActorPersonHint = false
-                    )
+                    val (foundAlbum, foundTracks) = GlobalMusicClient.fetchMovieSoundtrack(m, detailAlb.artist.takeIf { it.isNotBlank() })
                     if (foundAlbum != null) activeDetailAlbum = foundAlbum
                     activeAlbumTracks = foundTracks
                 }
@@ -751,8 +723,8 @@ fun GlobalSearchScreen(
     LaunchedEffect(activeDirectorName, personReloadNonce) {
         val dir = selectedDirector ?: return@LaunchedEffect
         if (dir.name != activeDirectorName) return@LaunchedEffect
-        val key = "dir:${dir.name}|${if (tmdbApiKey.isNotBlank()) "t" else "f"}"
-        val isForce = forceRefreshPersonKey == key || forceRefreshPersonKey == "dir:${dir.name}"
+        val key = "dir:${dir.name}"
+        val isForce = forceRefreshPersonKey == key
         if (isForce) forceRefreshPersonKey = null
         if (!isForce && sessionState.loadedPersonKey == key && personMovies.isNotEmpty()) return@LaunchedEffect
         sessionState.loadedPersonKey = key
@@ -780,8 +752,6 @@ fun GlobalSearchScreen(
                 selectedGeminiModel = selectedGeminiModel,
                 context = context,
                 forceRefresh = isForce,
-                tmdbPersonId = dir.tmdbPersonId,
-                tmdbApiKey = tmdbApiKey,
                 onPartial = { partial ->
                     if (selectedDirector?.name == dir.name && partial.isNotEmpty()) {
                         personMovies = partial
@@ -799,7 +769,7 @@ fun GlobalSearchScreen(
         } catch (ce: kotlinx.coroutines.CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            personLoadError = "v2.3.0 crash: ${t.javaClass.simpleName}: ${t.message?.take(60).orEmpty()}"
+            personLoadError = "v2.2.8 crash: ${t.javaClass.simpleName}: ${t.message?.take(60).orEmpty()}"
         } finally {
             isLoading = false
         }
@@ -825,8 +795,8 @@ fun GlobalSearchScreen(
     LaunchedEffect(activeActorName, personReloadNonce) {
         val actor = selectedActor ?: return@LaunchedEffect
         if (actor.name != activeActorName) return@LaunchedEffect
-        val key = "actor:${actor.name}|${if (tmdbApiKey.isNotBlank()) "t" else "f"}"
-        val isForce = forceRefreshPersonKey == key || forceRefreshPersonKey == "actor:${actor.name}"
+        val key = "actor:${actor.name}"
+        val isForce = forceRefreshPersonKey == key
         if (isForce) forceRefreshPersonKey = null
         if (!isForce && sessionState.loadedPersonKey == key && personMovies.isNotEmpty()) return@LaunchedEffect
         sessionState.loadedPersonKey = key
@@ -854,8 +824,6 @@ fun GlobalSearchScreen(
                 selectedGeminiModel = selectedGeminiModel,
                 context = context,
                 forceRefresh = isForce,
-                tmdbPersonId = actor.tmdbPersonId,
-                tmdbApiKey = tmdbApiKey,
                 onPartial = { partial ->
                     if (selectedActor?.name == actor.name && partial.isNotEmpty()) {
                         personMovies = partial
@@ -873,33 +841,9 @@ fun GlobalSearchScreen(
         } catch (ce: kotlinx.coroutines.CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            personLoadError = "v2.3.0 crash: ${t.javaClass.simpleName}: ${t.message?.take(60).orEmpty()}"
+            personLoadError = "v2.2.8 crash: ${t.javaClass.simpleName}: ${t.message?.take(60).orEmpty()}"
         } finally {
             isLoading = false
-        }
-    }
-
-    // Automatically check official TMDB translations (dubbed versions!) when a specific language chip is tapped,
-    // using already-cached personMovies (ZERO re-fetching of /movie_credits!).
-    LaunchedEffect(activeDirectorName, activeActorName, selectedLanguage, tmdbApiKey, isLoading) {
-        val personName = activeDirectorName ?: activeActorName ?: return@LaunchedEffect
-        if (isLoading || selectedLanguage == "All" || tmdbApiKey.isBlank() || personMovies.isEmpty()) return@LaunchedEffect
-        val isActorFlag = activeActorName != null
-        val updated = GlobalMusicClient.discoverDubbedMoviesForLanguage(
-            personName = personName,
-            isActor = isActorFlag,
-            movies = personMovies,
-            selectedLanguage = selectedLanguage,
-            tmdbApiKey = tmdbApiKey,
-            context = context,
-            onProgress = { partial ->
-                if ((selectedDirector?.name == personName || selectedActor?.name == personName)) {
-                    personMovies = partial
-                }
-            }
-        )
-        if ((selectedDirector?.name == personName || selectedActor?.name == personName) && updated !== personMovies) {
-            personMovies = updated
         }
     }
 
@@ -939,8 +883,7 @@ fun GlobalSearchScreen(
                 selectedGeminiModel = selectedGeminiModel,
                 countryCode = userProfile.countryCode,
                 preferredLanguage = userProfile.preferredLanguage,
-                locationHint = userProfile.locationSummary,
-                tmdbApiKey = tmdbApiKey
+                locationHint = userProfile.locationSummary
             )
             matchedPeople = res.matchedPeople
             albums = res.albums
@@ -1610,7 +1553,7 @@ fun GlobalSearchScreen(
                                 fontSize = 13.sp
                             )
                             Text(
-                                personLiveStage.ifBlank { "Checking TMDB, JioSaavn, Apple Music & Wikipedia" } + " · v2.3.0",
+                                personLiveStage.ifBlank { "Checking JioSaavn, Apple Music & Wikipedia" } + " · v2.2.8",
                                 color = AppleTextSecondary.copy(alpha = 0.65f),
                                 fontSize = 11.sp,
                                 textAlign = TextAlign.Center,
@@ -1621,7 +1564,7 @@ fun GlobalSearchScreen(
                 } else if (filteredMovies.isEmpty()) {
                     val diagText = personLoadError?.takeIf { it.isNotBlank() }
                         ?: GlobalMusicClient.lastPersonLoadSummary.takeIf { it.isNotBlank() }
-                        ?: "v2.3.0 · No response details"
+                        ?: "v2.2.8 · No response details"
                     Box(Modifier.weight(1f).fillMaxWidth().padding(28.dp), contentAlignment = Alignment.Center) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             Text(
@@ -1737,53 +1680,34 @@ fun GlobalSearchScreen(
 
                         val visibleMoviesLimit = sessionState.visibleMoviesLimitState.value
                         val shownMovies = filteredMovies.take(visibleMoviesLimit)
-                        itemsIndexed(shownMovies, key = { idx, m -> "pm_${m.tmdbMovieId ?: 0}_${m.title}_${m.year}_$idx" }) { _, movie ->
-                            val initialArt = movie.displayPosterForLanguage(selectedLanguage)
-                            var coverUrl by remember(movie.tmdbMovieId, movie.title, movie.year, selectedLanguage, initialArt) {
-                                mutableStateOf(initialArt)
-                            }
-                            var cardMovie by remember(movie.tmdbMovieId, movie.title, movie.year, selectedLanguage, movie.composerName, movie.localizedTitles) {
-                                mutableStateOf(movie)
-                            }
-                            // Batch visible localization: ONLY localize cards currently rendered on screen!
-                            LaunchedEffect(movie.tmdbMovieId, movie.title, movie.year, selectedDirector?.name, selectedLanguage, tmdbApiKey) {
-                                if (movie.tmdbMovieId != null && tmdbApiKey.isNotBlank()) {
-                                    val loc = GlobalMusicClient.localizeVisibleMovieCard(movie, selectedLanguage, tmdbApiKey)
-                                    cardMovie = loc
-                                    val locPoster = loc.displayPosterForLanguage(selectedLanguage)
-                                    if (!locPoster.isNullOrBlank()) coverUrl = locPoster
-                                    if (loc != movie) {
-                                        personMovies = personMovies.map { existing ->
-                                            if (existing.tmdbMovieId == loc.tmdbMovieId) loc else existing
-                                        }
-                                    }
-                                }
+                        itemsIndexed(shownMovies, key = { idx, m -> "pm_${m.title}_${m.year}_$idx" }) { _, movie ->
+                            // Use real Apple Music artwork URL instantly when available, else lazy-fetch poster!
+                            var coverUrl by remember(movie.title, movie.year, movie.artworkUrl) { mutableStateOf(movie.artworkUrl) }
+                            LaunchedEffect(movie.title, movie.year, selectedDirector?.name, movie.artworkUrl) {
                                 if (coverUrl.isNullOrBlank()) {
                                     delay(140L)
-                                    coverUrl = GlobalMusicClient.fetchMovieArtworkUrl(cardMovie, directorHint = selectedDirector?.name ?: cardMovie.composerName)
+                                    coverUrl = GlobalMusicClient.fetchMovieArtworkUrl(movie, directorHint = selectedDirector?.name)
                                 }
                             }
-                            val displayTitle = cardMovie.displayTitleForLanguage(selectedLanguage)
-                            val isDubbedVersion = cardMovie.isDubbedIn(selectedLanguage)
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clickable {
-                                        val cid = cardMovie.collectionId
-                                        if (cid != null && cid > 0L && selectedLanguage == "All" && cardMovie.tmdbMovieId == null) {
+                                        val cid = movie.collectionId
+                                        if (cid != null && cid > 0L) {
                                             openAlbumDetail(
                                                 GlobalAlbum(
                                                     collectionId = cid,
-                                                    name = displayTitle,
-                                                    artist = cardMovie.composerName ?: personHint ?: "",
-                                                    year = cardMovie.year,
-                                                    genre = cardMovie.language,
+                                                    name = movie.title,
+                                                    artist = personHint ?: "",
+                                                    year = movie.year,
+                                                    genre = movie.language,
                                                     trackCount = 0,
-                                                    artworkUrl = coverUrl ?: cardMovie.artworkUrl
+                                                    artworkUrl = coverUrl ?: movie.artworkUrl
                                                 )
                                             )
                                         } else {
-                                            openMovieFromList(cardMovie, personHint)
+                                            openMovieFromList(movie, personHint)
                                         }
                                     }
                                     .padding(horizontal = 16.dp, vertical = 10.dp),
@@ -1798,7 +1722,7 @@ fun GlobalSearchScreen(
                                 Spacer(Modifier.width(12.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        displayTitle,
+                                        movie.title,
                                         color = Color.White,
                                         fontSize = 16.sp,
                                         fontWeight = FontWeight.SemiBold,
@@ -1806,19 +1730,15 @@ fun GlobalSearchScreen(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     val subMeta = listOfNotNull(
-                                        cardMovie.year?.toString(),
-                                        if (isDubbedVersion) "$selectedLanguage (Dubbed)" else cardMovie.language.takeIf { it.isNotBlank() },
-                                        cardMovie.composerName?.takeIf { it.isNotBlank() && !it.equals(personHint, true) },
-                                        cardMovie.title.takeIf { !it.equals(displayTitle, ignoreCase = true) }
+                                        movie.year?.toString(),
+                                        movie.language.takeIf { it.isNotBlank() }
                                     ).joinToString(" · ")
                                     if (subMeta.isNotBlank()) {
                                         Text(
                                             subMeta,
                                             color = AppleTextSecondary,
                                             fontSize = 12.5.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
+                                            fontWeight = FontWeight.Medium
                                         )
                                     }
                                 }
@@ -1829,31 +1749,6 @@ fun GlobalSearchScreen(
                                 color = AppleSeparator.copy(alpha = 0.4f),
                                 modifier = Modifier.padding(start = 82.dp, end = 16.dp)
                             )
-                        }
-                        if (tmdbApiKey.isBlank()) {
-                            item(key = "tmdb_tip_row") {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 16.dp, vertical = 10.dp)
-                                        .clip(RoundedCornerShape(12.dp))
-                                        .background(Color(0xFF17181E))
-                                        .border(0.6.dp, Color(0xFF0A84FF).copy(alpha = 0.3f), RoundedCornerShape(12.dp))
-                                        .clickable(onClick = onOpenSettings)
-                                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Icon(Icons.Rounded.Movie, null, tint = Color(0xFF0A84FF), modifier = Modifier.size(18.dp))
-                                    Spacer(Modifier.width(8.dp))
-                                    Text(
-                                        "Add a free TMDB API key in Settings for full movie credits, dubbed filters & composers →",
-                                        color = AppleTextSecondary,
-                                        fontSize = 11.5.sp,
-                                        lineHeight = 15.sp,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                }
-                            }
                         }
                         if (filteredMovies.size > sessionState.visibleMoviesLimitState.value) {
                             item(key = "load_more_movies") {
@@ -3431,46 +3326,6 @@ private fun GlobalDetailFullOverlay(
                     item(key = "loading") {
                         Box(Modifier.fillMaxWidth().padding(vertical = 28.dp), contentAlignment = Alignment.Center) {
                             CircularProgressIndicator(color = AppleRed, strokeWidth = 2.dp, modifier = Modifier.size(26.dp))
-                        }
-                    }
-                } else if (albumTracks.isEmpty()) {
-                    item(key = "empty_soundtrack") {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 32.dp, horizontal = 16.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Icon(
-                                Icons.Rounded.Album,
-                                contentDescription = null,
-                                tint = AppleTextSecondary.copy(alpha = 0.7f),
-                                modifier = Modifier.size(34.dp)
-                            )
-                            Text(
-                                "No soundtrack songs listed for this movie",
-                                color = Color.White,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                textAlign = TextAlign.Center
-                            )
-                            Text(
-                                "It may be an instrumental score, documentary, or not indexed under this language.",
-                                color = AppleTextSecondary,
-                                fontSize = 12.sp,
-                                textAlign = TextAlign.Center
-                            )
-                            Box(
-                                modifier = Modifier
-                                    .padding(top = 4.dp)
-                                    .clip(RoundedCornerShape(18.dp))
-                                    .background(Color.White.copy(alpha = 0.12f))
-                                    .clickable(onClick = onReload)
-                                    .padding(horizontal = 16.dp, vertical = 8.dp)
-                            ) {
-                                Text("Reload Songs", color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
-                            }
                         }
                     }
                 } else {

@@ -53,7 +53,6 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Forum
 import androidx.compose.material.icons.rounded.Groups
-import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SwapVert
@@ -187,8 +186,6 @@ fun SettingsScreen(
     hasGeminiKey: Boolean,
     geminiApiKey: String = "",
     onSaveGeminiApiKey: (String) -> Unit = {},
-    tmdbApiKey: String = "",
-    onSaveTmdbApiKey: (String) -> Unit = {},
     onSaveConfig: (TelegramChannelConfig) -> Unit,
     onSyncChannel: () -> Unit,
     onOpenTelegramSongs: () -> Unit = {},
@@ -293,8 +290,6 @@ fun SettingsScreen(
                     hasGeminiKey = hasGeminiKey,
                     geminiApiKey = geminiApiKey,
                     onSaveGeminiApiKey = onSaveGeminiApiKey,
-                    tmdbApiKey = tmdbApiKey,
-                    onSaveTmdbApiKey = onSaveTmdbApiKey,
                     onOpenSmartScan = onOpenSmartScan,
                     onOpenDuplicateFinder = onOpenDuplicateFinder,
                     onOpenDownloadBots = { showDownloadBotsSheet = true },
@@ -470,8 +465,6 @@ private fun SettingsMainPage(
     hasGeminiKey: Boolean,
     geminiApiKey: String,
     onSaveGeminiApiKey: (String) -> Unit,
-    tmdbApiKey: String = "",
-    onSaveTmdbApiKey: (String) -> Unit = {},
     onOpenSmartScan: () -> Unit,
     onOpenDuplicateFinder: () -> Unit,
     onOpenDownloadBots: () -> Unit,
@@ -720,98 +713,6 @@ private fun SettingsMainPage(
                         ) {
                             Text("Open AI Queue & History →", color = Color(0xFF5AC8FA), fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
                         }
-                    }
-                }
-            }
-
-            // 2A-2. TMDB MOVIE & CAST API KEY (Powers Actor/Director movies, dubbed versions & composers)
-            var showTmdbKeyEditor by remember { mutableStateOf(false) }
-            var tmdbDraft by remember(tmdbApiKey) { mutableStateOf(tmdbApiKey) }
-            val hasTmdbKey = tmdbApiKey.isNotBlank()
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(AppleCard)
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { showTmdbKeyEditor = !showTmdbKeyEditor }
-                        .padding(16.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(Color(0xFF0A84FF).copy(alpha = 0.16f)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(Icons.Rounded.Movie, null, tint = Color(0xFF0A84FF), modifier = Modifier.size(22.dp))
-                    }
-                    Spacer(Modifier.width(14.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("TMDB Movie & Cast API", color = Color.White, fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold)
-                        Text(
-                            if (hasTmdbKey) "Free TMDB key configured (original & dubbed)" else "Add free TMDB API key for full movie & dub discovery",
-                            color = AppleTextSecondary,
-                            fontSize = 12.sp
-                        )
-                    }
-                    Icon(Icons.Rounded.ChevronRight, null, tint = AppleTextSecondary)
-                }
-                if (showTmdbKeyEditor) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        val tmdbMask = rememberImportMaskController("tmdb_api_key")
-                        var showTmdbKey by remember { mutableStateOf(false) }
-                        LaunchedEffect(tmdbMask.autoRevealed) { if (tmdbMask.autoRevealed) showTmdbKey = true }
-                        OutlinedTextField(
-                            value = tmdbDraft,
-                            onValueChange = { tmdbDraft = tmdbMask.transformEdit(tmdbDraft, it) },
-                            visualTransformation = if ((!tmdbMask.isLockedNow && showTmdbKey) || tmdbDraft.isBlank()) VisualTransformation.None else PasswordVisualTransformation(),
-                            label = { Text("Free TMDB API Key or Bearer Token") },
-                            placeholder = { Text("32-char v3 key or v4 token (themoviedb.org)") },
-                            singleLine = true,
-                            trailingIcon = {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    if (!tmdbMask.isLockedNow) {
-                                        IconButton(onClick = { showTmdbKey = !showTmdbKey }) {
-                                            Icon(
-                                                if (showTmdbKey) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                                "Toggle key visibility",
-                                                tint = AppleTextSecondary
-                                            )
-                                        }
-                                    }
-                                    TextButton(onClick = {
-                                        tmdbMask.commitUnlockOnSave()
-                                        onSaveTmdbApiKey(tmdbDraft.trim())
-                                        showTmdbKeyEditor = false
-                                    }) {
-                                        Text("Save", color = AppleRed, fontWeight = FontWeight.Bold)
-                                    }
-                                }
-                            },
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedTextColor = Color.White,
-                                unfocusedTextColor = Color.White,
-                                focusedBorderColor = Color(0xFF0A84FF),
-                                unfocusedBorderColor = AppleSeparator
-                            ),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Text(
-                            "Free personal key from themoviedb.org/settings/api enables localized titles, dubbed language filter & composer detection.",
-                            color = AppleTextSecondary,
-                            fontSize = 11.sp,
-                            lineHeight = 15.sp
-                        )
                     }
                 }
             }
@@ -2494,7 +2395,7 @@ private fun SettingsBackupBottomSheet(
     val lockedKeys = remember(mode) {
         com.applemusicoffline.app.data.AppSettingsBackupManager.loadImportedMaskedKeys(ctx)
     }
-    val lockMetadata = "gemini_api_key" in lockedKeys || "tmdb_api_key" in lockedKeys
+    val lockMetadata = "gemini_api_key" in lockedKeys
     val lockRealAudio = "tdlib_api_id" in lockedKeys || "tdlib_api_hash" in lockedKeys
     val lockDownloadBots = "download_bots_imported" in lockedKeys
     val lockTelegram = "tg_stream_token" in lockedKeys || "tg_channel_id" in lockedKeys
@@ -2644,7 +2545,7 @@ private fun SettingsBackupBottomSheet(
                         }
                         ExportCheckRow(
                             "Metadata Scanner",
-                            if (lockMetadata) "Locked · Imported (cannot re-export)" else "Gemini, TMDB & ACRCloud keys",
+                            if (lockMetadata) "Locked · Imported (cannot re-export)" else "Gemini key, model & ACRCloud",
                             incMetadata,
                             enabled = !lockMetadata
                         ) { incMetadata = it }

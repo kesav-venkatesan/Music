@@ -91,7 +91,6 @@ data class AppUiState(
     val showCastSheet: Boolean = false,
     val showSmartScanSheet: Boolean = false,
     val geminiApiKey: String = "",
-    val tmdbApiKey: String = "",
     val selectedGeminiModel: String = SmartMetadataScanner.MODEL_AUTO,
     val availableGeminiModels: List<String> = SmartMetadataScanner.FREE_GEMINI_MODELS,
     val isRefreshingGeminiModels: Boolean = false,
@@ -219,7 +218,6 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private val _ui = MutableStateFlow(
         AppUiState(
             geminiApiKey = com.applemusicoffline.app.data.SecureKeyVault.getSecret(app, prefs, "gemini_api_key"),
-            tmdbApiKey = com.applemusicoffline.app.data.SecureKeyVault.getSecret(app, prefs, "tmdb_api_key"),
             selectedGeminiModel = prefs.getString("selected_gemini_model", SmartMetadataScanner.MODEL_AUTO)
                 ?: SmartMetadataScanner.MODEL_AUTO,
             acrCloudConfig = com.applemusicoffline.app.data.AcrCloudConfig(
@@ -562,18 +560,6 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         _ui.update { it.copy(geminiApiKey = cleaned) }
         showToast(if (cleaned.isNotEmpty()) "Free Gemini API key saved locally" else "Gemini API key cleared")
         if (cleaned.isNotEmpty()) refreshLiveGeminiModels()
-    }
-
-    fun saveTmdbApiKey(key: String) {
-        val cleaned = key.trim()
-        val prev = _ui.value.tmdbApiKey.trim()
-        if (cleaned != prev) {
-            com.applemusicoffline.app.data.AppSettingsBackupManager.clearImportedMaskForKey(app, "tmdb_api_key")
-        }
-        com.applemusicoffline.app.data.SecureKeyVault.putEncrypted(app, prefs.edit(), "tmdb_api_key", cleaned).apply()
-        com.applemusicoffline.app.data.GlobalMusicClient.clearTmdbAndPersonCaches()
-        _ui.update { it.copy(tmdbApiKey = cleaned) }
-        showToast(if (cleaned.isNotEmpty()) "Free TMDB API key saved locally" else "TMDB API key cleared")
     }
 
     fun selectGeminiModel(model: String) {
@@ -1708,7 +1694,6 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         _ui.update {
             it.copy(
                 geminiApiKey = com.applemusicoffline.app.data.SecureKeyVault.getSecret(app, prefs, "gemini_api_key"),
-                tmdbApiKey = com.applemusicoffline.app.data.SecureKeyVault.getSecret(app, prefs, "tmdb_api_key"),
                 selectedGeminiModel = prefs.getString("selected_gemini_model", SmartMetadataScanner.MODEL_AUTO)
                     ?: SmartMetadataScanner.MODEL_AUTO,
                 acrCloudConfig = com.applemusicoffline.app.data.AcrCloudConfig(
@@ -2317,8 +2302,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         com.applemusicoffline.app.data.TelegramChannelStore.saveConfig(app, com.applemusicoffline.app.data.TelegramChannelConfig())
         com.applemusicoffline.app.data.OneDriveStore.wipeAllConfigAndCache(app)
         com.applemusicoffline.app.data.AppSettingsBackupManager.setCloudWriteAllowed(app, false)
-        prefs.edit().remove("gemini_api_key").remove("tmdb_api_key").apply()
-        com.applemusicoffline.app.data.GlobalMusicClient.clearTmdbAndPersonCaches()
+        prefs.edit().remove("gemini_api_key").apply()
         _ui.update {
             it.copy(
                 firebaseConfig = com.applemusicoffline.app.data.FirebaseCatalogConfig(),
@@ -2326,7 +2310,6 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 oneDriveConfig = com.applemusicoffline.app.data.OneDriveConfig(),
                 oneDriveAccounts = emptyList(),
                 geminiApiKey = "",
-                tmdbApiKey = "",
                 cloudWriteAllowed = false,
                 telegramRealAudioMode = false,
                 songRequests = emptyList()
