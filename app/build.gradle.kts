@@ -12,8 +12,8 @@ android {
     applicationId = "com.applemusicoffline.app"
     minSdk = 26
     targetSdk = 36
-    versionCode = 100
-    versionName = "2.3.1"
+    versionCode = 103
+    versionName = "2.3.4"
     ndk {
       abiFilters += setOf("arm64-v8a", "armeabi-v7a")
     }
@@ -94,6 +94,7 @@ dependencies {
   // Local tests
   testImplementation(libs.junit)
   testImplementation(libs.kotlinx.coroutines.test)
+  testImplementation("org.json:json:20240303")
 
   // Instrumented tests
   androidTestImplementation(libs.androidx.test.core)

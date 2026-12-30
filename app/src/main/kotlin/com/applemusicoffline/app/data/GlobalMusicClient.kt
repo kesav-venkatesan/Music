@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -85,6 +86,32 @@ data class GlobalSearchResponse(
     val albums: List<GlobalAlbum> = emptyList(),
     val matchedPeople: List<GlobalPersonCollection> = emptyList(),
     val correctedQuery: String? = null
+)
+
+data class SaavnAlbumPage(
+    val albums: List<GlobalAlbum>,
+    val total: Int,
+    val hasMore: Boolean
+)
+
+data class SaavnSongPage(
+    val tracks: List<GlobalTrack>,
+    val total: Int,
+    val hasMore: Boolean
+)
+
+data class PagedPersonMoviesResult(
+    val appended: List<PersonMovie>,
+    val nextPage: Int,
+    val hasMoreRemote: Boolean,
+    val error: String? = null
+)
+
+data class PagedSearchTracksResult(
+    val appended: List<GlobalTrack>,
+    val nextPage: Int,
+    val hasMoreRemote: Boolean,
+    val error: String? = null
 )
 
 data class TelegramBotConfig(
@@ -164,17 +191,19 @@ object GlobalMusicClient {
     private val searchCache = object : LinkedHashMap<String, GlobalSearchResponse>(48, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, GlobalSearchResponse>?): Boolean = size > 40
     }
-    // Separate bounded pool STRICTLY for background portraits & movie posters.
-    // fetchPersonMoviesInstant & searchGlobal run directly on Dispatchers.IO so
-    // background images can NEVER starve or deadlock actor/director loading or search!
-    // Single shared semaphore throttles background portraits so Discover launch never bursts Wikipedia into HTTP 429!
+    // Separate bounded daemon pool STRICTLY for background portraits & movie posters
+    // so image loading can NEVER starve or deadlock Discover or Dispatchers.IO!
     private val portraitSemaphore = Semaphore(2)
-    private val backgroundArtIo = Dispatchers.IO.limitedParallelism(2)
-    // Cached daemon pool (never permanently wedges if Android OS TCP sockets stall on mobile data!)
+    private val artNetExecutor = java.util.concurrent.Executors.newFixedThreadPool(3) { r ->
+        Thread(r, "discover-art-net").apply { isDaemon = true }
+    }
+    // Cached daemon pool for ALL Discover catalog/search/soundtrack network calls
+    // (never permanently wedges if Dispatchers.IO or OS TCP sockets stall on mobile data!)
     private val personNetExecutor = java.util.concurrent.Executors.newCachedThreadPool { r ->
         Thread(r, "discover-person-net").apply { isDaemon = true }
     }
-    private val WIKI_UA = "AppleMusicOffline/2.2 (Android music player; https://example.org/applemusicoffline)"
+    private val personNetDispatcher = personNetExecutor.asCoroutineDispatcher()
+    private val WIKI_UA = "AppleMusicOffline/2.3 (Android music player; https://example.org/applemusicoffline)"
     @Volatile var lastPersonLoadError: String? = null
     @Volatile var lastPersonLoadSummary: String = ""
 
@@ -200,58 +229,71 @@ object GlobalMusicClient {
         "indian express", "hindustan times", "deccan chronicle", "film companion"
     )
 
-    suspend fun loadActorPortraits(context: Context): List<GlobalPersonCollection> = withContext(backgroundArtIo) {
-        cachedActors?.takeIf { it.isNotEmpty() }?.let { return@withContext it }
-        val loaded = coroutineScope {
+    private suspend fun <T> runOnPool(
+        executor: java.util.concurrent.ExecutorService,
+        timeoutMs: Long,
+        fallback: T,
+        block: () -> T
+    ): T {
+        val future = try {
+            executor.submit<T> {
+                try { block() } catch (_: Throwable) { fallback }
+            }
+        } catch (_: Throwable) {
+            return fallback
+        }
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (!future.isDone && System.currentTimeMillis() < deadline) {
+            kotlinx.coroutines.delay(40L)
+        }
+        return if (future.isDone) {
+            runCatching { future.get() }.getOrDefault(fallback)
+        } else {
+            future.cancel(true)
+            fallback
+        }
+    }
+
+    suspend fun loadActorPortraits(context: Context): List<GlobalPersonCollection> {
+        cachedActors?.takeIf { it.isNotEmpty() }?.let { return it }
+        val loaded = runOnPool(artNetExecutor, 18_000L, CURATED_ACTORS) {
             CURATED_ACTORS.map { actor ->
-                async {
-                    portraitSemaphore.withPermit {
-                        val file = runCatching {
-                            SmartMetadataScanner.fetchDirectorPortraitCached(context, actor.wikipediaTitle ?: actor.name)
-                        }.getOrNull()
-                        actor.copy(portraitPath = file?.absolutePath)
-                    }
-                }
-            }.awaitAll()
+                val file = runCatching {
+                    SmartMetadataScanner.fetchDirectorPortraitCached(context, actor.wikipediaTitle ?: actor.name)
+                }.getOrNull()
+                actor.copy(portraitPath = file?.absolutePath)
+            }
         }
         if (loaded.any { it.portraitPath != null }) cachedActors = loaded
-        loaded
+        return loaded
     }
 
-    suspend fun loadActressPortraits(context: Context): List<GlobalPersonCollection> = withContext(backgroundArtIo) {
-        cachedActresses?.takeIf { it.isNotEmpty() }?.let { return@withContext it }
-        val loaded = coroutineScope {
+    suspend fun loadActressPortraits(context: Context): List<GlobalPersonCollection> {
+        cachedActresses?.takeIf { it.isNotEmpty() }?.let { return it }
+        val loaded = runOnPool(artNetExecutor, 18_000L, CURATED_ACTRESSES) {
             CURATED_ACTRESSES.map { actress ->
-                async {
-                    portraitSemaphore.withPermit {
-                        val file = runCatching {
-                            SmartMetadataScanner.fetchDirectorPortraitCached(context, actress.wikipediaTitle ?: actress.name)
-                        }.getOrNull()
-                        actress.copy(portraitPath = file?.absolutePath)
-                    }
-                }
-            }.awaitAll()
+                val file = runCatching {
+                    SmartMetadataScanner.fetchDirectorPortraitCached(context, actress.wikipediaTitle ?: actress.name)
+                }.getOrNull()
+                actress.copy(portraitPath = file?.absolutePath)
+            }
         }
         if (loaded.any { it.portraitPath != null }) cachedActresses = loaded
-        loaded
+        return loaded
     }
 
-    suspend fun loadDirectorPortraits(context: Context): List<CuratedMusicDirector> = withContext(backgroundArtIo) {
-        cachedDirectors?.takeIf { it.isNotEmpty() }?.let { return@withContext it }
-        val loaded = coroutineScope {
+    suspend fun loadDirectorPortraits(context: Context): List<CuratedMusicDirector> {
+        cachedDirectors?.takeIf { it.isNotEmpty() }?.let { return it }
+        val loaded = runOnPool(artNetExecutor, 18_000L, CURATED_DIRECTORS) {
             CURATED_DIRECTORS.map { dir ->
-                async {
-                    portraitSemaphore.withPermit {
-                        val file = runCatching {
-                            SmartMetadataScanner.fetchDirectorPortraitCached(context, dir.name)
-                        }.getOrNull()
-                        dir.copy(portraitPath = file?.absolutePath)
-                    }
-                }
-            }.awaitAll()
+                val file = runCatching {
+                    SmartMetadataScanner.fetchDirectorPortraitCached(context, dir.name)
+                }.getOrNull()
+                dir.copy(portraitPath = file?.absolutePath)
+            }
         }
         if (loaded.any { it.portraitPath != null }) cachedDirectors = loaded
-        loaded
+        return loaded
     }
 
     /**
@@ -285,135 +327,135 @@ object GlobalMusicClient {
         countryCode: String = "IN",
         preferredLanguage: String = "All",
         locationHint: String = ""
-    ): GlobalSearchResponse = withContext(Dispatchers.IO) {
-        val q = rawQuery.trim()
-        if (q.isBlank()) return@withContext GlobalSearchResponse(emptyList(), emptyList())
+    ): GlobalSearchResponse = runOnPool(
+        executor = personNetExecutor,
+        timeoutMs = 11_500L,
+        fallback = GlobalSearchResponse(emptyList(), emptyList())
+    ) {
+        kotlinx.coroutines.runBlocking {
+            val q = rawQuery.trim()
+            if (q.isBlank()) return@runBlocking GlobalSearchResponse(emptyList(), emptyList())
 
-        val region = countryCode.trim().uppercase().ifBlank { "IN" }
-        val cacheKey = "${q.lowercase()}|$languageFilter|$region|${preferredLanguage.lowercase()}"
-        synchronized(searchCache) { searchCache[cacheKey] }?.let { return@withContext it }
+            val region = countryCode.trim().uppercase().ifBlank { "IN" }
+            val cacheKey = "${q.lowercase()}|$languageFilter|$region|${preferredLanguage.lowercase()}"
+            synchronized(searchCache) { searchCache[cacheKey] }?.let { return@runBlocking it }
 
-        // NEVER poison Apple Music search by appending language ("thiruda thiruda Tamil" can fail when album is tagged "Soundtrack"/"Indian"!).
-        // Instead, query JioSaavn (primary unrestricted South-Indian & global catalog!) + Apple Music in parallel using the CLEAN query.
-        val parallelResult = coroutineScope {
-            val saavnAlbumsJob = async { queryJioSaavnAlbums(q, limit = 25) }
-            val saavnTracksJob = async { queryJioSaavnSongs(q, limit = 40) }
-            val aJob = async { queryItunesAlbums(q, limit = 30, country = region) }
-            val tJob = async { queryItunesSongs(q, limit = 40, country = region) }
-            val pJob = async { detectPeopleMatches(q) }
-            val sJob = async { if (q.length >= 4) fetchSpellingSuggestion(q) else null }
-            val mergedAlbums = mergeAlbumsSmart(aJob.await(), saavnAlbumsJob.await())
-            val mergedTracks = mergeTracksSmart(tJob.await(), saavnTracksJob.await())
-            Pair(Triple(mergedAlbums, mergedTracks, pJob.await()), sJob.await())
-        }
-        val (initialAlbums, initialTracks, peopleMatches) = parallelResult.first
-        val wikiSuggestion = parallelResult.second
-        var albums = initialAlbums
-        var tracks = initialTracks
-        var people = peopleMatches
-        var corrected: String? = null
+            val saavnAlbumsFut = runCatching { personNetExecutor.submit<List<GlobalAlbum>> { queryJioSaavnAlbums(q, limit = 40) } }.getOrNull()
+            val saavnTracksFut = runCatching { personNetExecutor.submit<List<GlobalTrack>> { queryJioSaavnSongs(q, limit = 40) } }.getOrNull()
+            val aFut = runCatching { personNetExecutor.submit<List<GlobalAlbum>> { queryItunesAlbums(q, limit = 30, country = region) } }.getOrNull()
+            val tFut = runCatching { personNetExecutor.submit<List<GlobalTrack>> { queryItunesSongs(q, limit = 40, country = region) } }.getOrNull()
+            val pFut = runCatching { personNetExecutor.submit<List<GlobalPersonCollection>> { kotlinx.coroutines.runBlocking { detectPeopleMatches(q) } } }.getOrNull()
+            val sFut = if (q.length >= 4) runCatching { personNetExecutor.submit<String?> { fetchSpellingSuggestion(q) } }.getOrNull() else null
 
-        val normRaw = q.lowercase().replace(Regex("""[^a-z0-9]"""), "")
-        val weakInitialResults = !hasStrongMatch(q, albums, tracks) && people.isEmpty()
+            val mergedAlbums = mergeAlbumsSmart(
+                runCatching { aFut?.get(7, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull().orEmpty(),
+                runCatching { saavnAlbumsFut?.get(7, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull().orEmpty()
+            )
+            val mergedTracks = mergeTracksSmart(
+                runCatching { tFut?.get(7, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull().orEmpty(),
+                runCatching { saavnTracksFut?.get(7, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull().orEmpty()
+            )
+            val peopleMatches = runCatching { pFut?.get(7, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull().orEmpty()
+            val wikiSuggestion = runCatching { sFut?.get(5, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull()
 
-        // 1) Check free Wikipedia spelling suggestion even when search returned loose/wrong hits!
-        val cleanWikiSug = wikiSuggestion?.trim()?.takeIf {
-            it.isNotBlank() &&
-                !it.equals(q, ignoreCase = true) &&
-                it.lowercase().replace(Regex("""[^a-z0-9]"""), "") != normRaw
-        }
-        if (cleanWikiSug != null) {
-            corrected = cleanWikiSug
-            if (weakInitialResults) {
-                val (retryAlbums, retryTracks, retryPeople) = coroutineScope {
-                    val saj = async { queryJioSaavnAlbums(cleanWikiSug, limit = 16) }
-                    val stj = async { queryJioSaavnSongs(cleanWikiSug, limit = 30) }
-                    val aj = async { queryItunesAlbums(cleanWikiSug, limit = 14, country = region) }
-                    val tj = async { queryItunesSongs(cleanWikiSug, limit = 30, country = region) }
-                    val pj = async { detectPeopleMatches(cleanWikiSug) }
-                    Triple(
-                        mergeAlbumsSmart(aj.await(), saj.await()),
-                        mergeTracksSmart(tj.await(), stj.await()),
-                        pj.await()
-                    )
-                }
-                if (retryTracks.isNotEmpty() || retryAlbums.isNotEmpty() || retryPeople.isNotEmpty()) {
-                    albums = mergeAlbumsSmart(retryAlbums, albums)
-                    tracks = mergeTracksSmart(retryTracks, tracks)
-                    people = (retryPeople + people).distinctBy { it.name.lowercase() }
-                }
-            }
-        }
+            var albums = mergedAlbums
+            var tracks = mergedTracks
+            var people = peopleMatches
+            var corrected: String? = null
 
-        // 2) Silent background Gemini spell-corrector when Wikipedia had no suggestion AND results look wrong/empty
-        if (corrected == null && weakInitialResults && geminiApiKey.isNotBlank() && q.length >= 4) {
-            val aiCanon = silentAiResolveQuery(q, geminiApiKey, selectedGeminiModel, preferredLanguage, locationHint)
-            val cleanAi = aiCanon?.trim()?.takeIf {
+            val normRaw = q.lowercase().replace(Regex("""[^a-z0-9]"""), "")
+            val weakInitialResults = !hasStrongMatch(q, albums, tracks) && people.isEmpty()
+
+            val cleanWikiSug = wikiSuggestion?.trim()?.takeIf {
                 it.isNotBlank() &&
                     !it.equals(q, ignoreCase = true) &&
                     it.lowercase().replace(Regex("""[^a-z0-9]"""), "") != normRaw
             }
-            if (cleanAi != null) {
-                corrected = cleanAi
-                val (aa, tt, pp) = coroutineScope {
-                    val saj = async { queryJioSaavnAlbums(cleanAi, limit = 16) }
-                    val stj = async { queryJioSaavnSongs(cleanAi, limit = 30) }
-                    val aj = async { queryItunesAlbums(cleanAi, limit = 14, country = region) }
-                    val tj = async { queryItunesSongs(cleanAi, limit = 30, country = region) }
-                    val pj = async { detectPeopleMatches(cleanAi) }
-                    Triple(
-                        mergeAlbumsSmart(aj.await(), saj.await()),
-                        mergeTracksSmart(tj.await(), stj.await()),
-                        pj.await()
+            if (cleanWikiSug != null) {
+                corrected = cleanWikiSug
+                if (weakInitialResults) {
+                    val saj = runCatching { personNetExecutor.submit<List<GlobalAlbum>> { queryJioSaavnAlbums(cleanWikiSug, limit = 20) } }.getOrNull()
+                    val stj = runCatching { personNetExecutor.submit<List<GlobalTrack>> { queryJioSaavnSongs(cleanWikiSug, limit = 30) } }.getOrNull()
+                    val aj = runCatching { personNetExecutor.submit<List<GlobalAlbum>> { queryItunesAlbums(cleanWikiSug, limit = 14, country = region) } }.getOrNull()
+                    val tj = runCatching { personNetExecutor.submit<List<GlobalTrack>> { queryItunesSongs(cleanWikiSug, limit = 30, country = region) } }.getOrNull()
+                    val pj = runCatching { personNetExecutor.submit<List<GlobalPersonCollection>> { kotlinx.coroutines.runBlocking { detectPeopleMatches(cleanWikiSug) } } }.getOrNull()
+                    val retryAlbums = mergeAlbumsSmart(
+                        runCatching { aj?.get(5, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull().orEmpty(),
+                        runCatching { saj?.get(5, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull().orEmpty()
                     )
-                }
-                if (aa.isNotEmpty() || tt.isNotEmpty() || pp.isNotEmpty()) {
-                    albums = mergeAlbumsSmart(aa, albums)
-                    tracks = mergeTracksSmart(tt, tracks)
-                    people = (pp + people).distinctBy { it.name.lowercase() }
+                    val retryTracks = mergeTracksSmart(
+                        runCatching { tj?.get(5, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull().orEmpty(),
+                        runCatching { stj?.get(5, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull().orEmpty()
+                    )
+                    val retryPeople = runCatching { pj?.get(5, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull().orEmpty()
+                    if (retryTracks.isNotEmpty() || retryAlbums.isNotEmpty() || retryPeople.isNotEmpty()) {
+                        albums = mergeAlbumsSmart(retryAlbums, albums)
+                        tracks = mergeTracksSmart(retryTracks, tracks)
+                        people = (retryPeople + people).distinctBy { it.name.lowercase() }
+                    }
                 }
             }
-        }
 
-        val normQ = (corrected ?: q).lowercase()
-        val prefLang = preferredLanguage.takeIf { languageFilter == "All" && it.isNotBlank() && !it.equals("All", true) }
-        val filteredAlbums = filterAlbumsByLanguage(albums, languageFilter)
-        val sortedAlbums = filteredAlbums.sortedByDescending { a ->
-            val na = a.name.lowercase()
-            val langBoost = if (prefLang != null && (a.genre.contains(prefLang, true) || a.name.contains(prefLang, true))) 1 else 0
-            (when {
-                na == normQ -> 6
-                na.startsWith(normQ) -> 4
-                na.contains(normQ) -> 2
-                else -> 0
-            }) + langBoost
-        }
+            if (corrected == null && weakInitialResults && geminiApiKey.isNotBlank() && q.length >= 4) {
+                val aiCanon = silentAiResolveQuery(q, geminiApiKey, selectedGeminiModel, preferredLanguage, locationHint)
+                val cleanAi = aiCanon?.trim()?.takeIf {
+                    it.isNotBlank() &&
+                        !it.equals(q, ignoreCase = true) &&
+                        it.lowercase().replace(Regex("""[^a-z0-9]"""), "") != normRaw
+                }
+                if (cleanAi != null) {
+                    corrected = cleanAi
+                    val aa = mergeAlbumsSmart(queryItunesAlbums(cleanAi, limit = 14, country = region), queryJioSaavnAlbums(cleanAi, limit = 20))
+                    val tt = mergeTracksSmart(queryItunesSongs(cleanAi, limit = 30, country = region), queryJioSaavnSongs(cleanAi, limit = 30))
+                    val pp = detectPeopleMatches(cleanAi)
+                    if (aa.isNotEmpty() || tt.isNotEmpty() || pp.isNotEmpty()) {
+                        albums = mergeAlbumsSmart(aa, albums)
+                        tracks = mergeTracksSmart(tt, tracks)
+                        people = (pp + people).distinctBy { it.name.lowercase() }
+                    }
+                }
+            }
 
-        val filteredTracks = filterByLanguage(tracks, languageFilter)
-            .sortedByDescending { t ->
-                val nt = t.title.lowercase()
-                val na = t.album.lowercase()
-                val langBoost = if (prefLang != null && (t.genre.contains(prefLang, true) || t.album.contains(prefLang, true))) 1 else 0
+            val normQ = (corrected ?: q).lowercase()
+            val prefLang = preferredLanguage.takeIf { languageFilter == "All" && it.isNotBlank() && !it.equals("All", true) }
+            val filteredAlbums = filterAlbumsByLanguage(albums, languageFilter)
+            val sortedAlbums = filteredAlbums.sortedByDescending { a ->
+                val na = a.name.lowercase()
+                val langBoost = if (prefLang != null && (a.genre.contains(prefLang, true) || a.name.contains(prefLang, true))) 1 else 0
                 (when {
-                    na == normQ -> 8
-                    nt.startsWith(normQ) -> 6
-                    nt.contains(normQ) -> 4
+                    na == normQ -> 6
+                    na.startsWith(normQ) -> 4
                     na.contains(normQ) -> 2
                     else -> 0
                 }) + langBoost
             }
-        val response = GlobalSearchResponse(filteredTracks, sortedAlbums, people, corrected)
-        if (people.isNotEmpty() || sortedAlbums.isNotEmpty() || filteredTracks.isNotEmpty()) {
-            synchronized(searchCache) { searchCache[cacheKey] = response }
+
+            val filteredTracks = filterByLanguage(tracks, languageFilter)
+                .sortedByDescending { t ->
+                    val nt = t.title.lowercase()
+                    val na = t.album.lowercase()
+                    val langBoost = if (prefLang != null && (t.genre.contains(prefLang, true) || t.album.contains(prefLang, true))) 1 else 0
+                    (when {
+                        na == normQ -> 8
+                        nt.startsWith(normQ) -> 6
+                        nt.contains(normQ) -> 4
+                        na.contains(normQ) -> 2
+                        else -> 0
+                    }) + langBoost
+                }
+            val response = GlobalSearchResponse(filteredTracks, sortedAlbums, people, corrected)
+            if (people.isNotEmpty() || sortedAlbums.isNotEmpty() || filteredTracks.isNotEmpty()) {
+                synchronized(searchCache) { searchCache[cacheKey] = response }
+            }
+            response
         }
-        response
     }
 
     /**
      * Universal Wikipedia lookup for ANY actor, actress, artist, singer, band, or music director worldwide.
      * Fetches portraits in parallel for snappy response speed!
      */
-    private suspend fun detectPeopleMatches(rawQuery: String): List<GlobalPersonCollection> = withContext(Dispatchers.IO) {
+    private suspend fun detectPeopleMatches(rawQuery: String): List<GlobalPersonCollection> = withContext(personNetDispatcher) {
         val cleaned = rawQuery.trim()
             .replace(Regex("""\b(?:songs?|playlist|hits?|tracks?|collection|all|movies?|bgm|album|best\s+of|mp3|audio)\b""", RegexOption.IGNORE_CASE), "")
             .replace(Regex("""\s+"""), " ")
@@ -449,7 +491,7 @@ object GlobalMusicClient {
         // 3. Run Apple Music, JioSaavn, Deezer, and Wikipedia artist/actor lookups IN PARALLEL!
         data class DraftPersonWithArt(val person: GlobalPersonCollection, val fallbackArt: String? = null)
         val externalMatches = coroutineScope {
-            val appleJob = async(Dispatchers.IO) {
+            val appleJob = async(personNetDispatcher) {
                 runCatching {
                     val out = mutableListOf<DraftPersonWithArt>()
                     val url = "https://itunes.apple.com/search?term=${enc(cleaned)}&entity=musicArtist&limit=3&country=IN"
@@ -484,7 +526,7 @@ object GlobalMusicClient {
                     out
                 }.getOrDefault(emptyList())
             }
-            val saavnJob = async(Dispatchers.IO) {
+            val saavnJob = async(personNetDispatcher) {
                 runCatching {
                     val out = mutableListOf<DraftPersonWithArt>()
                     val url = "https://www.jiosaavn.com/api.php?__call=search.getArtistResults&q=${enc(cleaned)}&_format=json&_marker=0&api_version=4&ctx=web6dot0"
@@ -524,7 +566,7 @@ object GlobalMusicClient {
                     out
                 }.getOrDefault(emptyList())
             }
-            val deezerJob = async(Dispatchers.IO) {
+            val deezerJob = async(personNetDispatcher) {
                 runCatching {
                     val out = mutableListOf<DraftPersonWithArt>()
                     val url = "https://api.deezer.com/search/artist?q=${enc(cleaned)}&limit=3"
@@ -560,7 +602,7 @@ object GlobalMusicClient {
                     out
                 }.getOrDefault(emptyList())
             }
-            val wikiJob = async(Dispatchers.IO) {
+            val wikiJob = async(personNetDispatcher) {
                 runCatching {
                     val out = mutableListOf<DraftPersonWithArt>()
                     for (qStr in listOf(cleaned, "$cleaned actor", "$cleaned singer")) {
@@ -632,7 +674,7 @@ object GlobalMusicClient {
         // Fetch portraits in PARALLEL (Wikipedia first, falling back to verified Deezer/JioSaavn artist portraits!)
         coroutineScope {
             draftMatches.distinctBy { it.name.lowercase() }.take(4).map { p ->
-                async(Dispatchers.IO) {
+                async(personNetDispatcher) {
                     val fbArt = fallbackArtMap[p.name.lowercase()]
                     val pUrl = fetchWikipediaPortraitUrl(p.wikipediaTitle ?: p.name) ?: fbArt
                     p.copy(portraitUrl = pUrl)
@@ -1044,7 +1086,7 @@ object GlobalMusicClient {
         // 1. RAM cache (instant <1ms)
         if (!forceRefresh) {
             personMoviesCache[cacheKey]?.takeIf { it.isNotEmpty() }?.let {
-                lastPersonLoadSummary = "v2.2.8 · RAM cache (${it.size})"
+                lastPersonLoadSummary = "v2.3.4 · RAM cache (${it.size})"
                 return it
             }
             // 2. Disk cache on dedicated daemon thread (max 1.5s, never touches Dispatchers.IO!)
@@ -1062,7 +1104,7 @@ object GlobalMusicClient {
                     val disk = runCatching { diskFuture.get() }.getOrNull()
                     if (!disk.isNullOrEmpty()) {
                         personMoviesCache[cacheKey] = disk
-                        lastPersonLoadSummary = "v2.2.8 · Disk cache (${disk.size})"
+                        lastPersonLoadSummary = "v2.3.4 · Disk cache (${disk.size})"
                         return disk
                     }
                 } else {
@@ -1189,7 +1231,7 @@ object GlobalMusicClient {
         val saavnFuture = runCatching {
             personNetExecutor.submit<List<PersonMovie>> {
                 try {
-                    queryJioSaavnAlbums(personName, limit = 25, errorsOut = saavnErrs).map { a ->
+                    queryJioSaavnAlbums(personName, limit = 50, errorsOut = saavnErrs).map { a ->
                         PersonMovie(
                             title = SmartMetadataScanner.cleanMovieName(a.name).ifBlank { a.name },
                             year = a.year,
@@ -1228,7 +1270,7 @@ object GlobalMusicClient {
             }
         }.getOrNull()
 
-        val fastPages = (candidates.take(2) + extraSubPages).distinct()
+        val fastPages = (candidates.take(2) + personName + extraSubPages).distinct()
         val wikiFutures = fastPages.mapNotNull { pg ->
             runCatching {
                 personNetExecutor.submit<List<PersonMovie>> {
@@ -1367,7 +1409,7 @@ object GlobalMusicClient {
         }
         errors.addAll(wikiErrs)
 
-        lastPersonLoadSummary = "v2.2.8 · S=$saavnStatus · A=$appleStatus · W=$wikiStatus"
+        lastPersonLoadSummary = "v2.3.4 · S=$saavnStatus · A=$appleStatus · W=$wikiStatus"
         var cleaned = buildCombinedSnapshot()
 
         // Optional silent Gemini fallback ONLY if all web sources returned < 4 items
@@ -1404,6 +1446,110 @@ object GlobalMusicClient {
             lastPersonLoadError = lastPersonLoadSummary
         }
         return cleaned
+    }
+
+    /**
+     * Infinite active-scroll page loader (`Dispatchers.IO`-FREE):
+     * Loads JioSaavn album pages `p = 2, 3, 4, ...` (40 albums per page; e.g. A. R. Rahman has 3,398+!)
+     * and returns ONLY newly discovered items to append directly to the back of the list.
+     */
+    suspend fun fetchMorePersonMoviesPage(
+        personName: String,
+        isActor: Boolean,
+        startSaavnPage: Int,
+        existingMovies: List<PersonMovie>,
+        context: Context? = null
+    ): PagedPersonMoviesResult {
+        val cacheKey = "${if (isActor) "a" else "d"}|${personName.lowercase().trim()}"
+        val seenKeys = existingMovies.mapTo(mutableSetOf()) {
+            "${NON_ALNUM_REGEX.replace(it.title.lowercase(), "")}|${it.year ?: 0}"
+        }
+        val seenCids = existingMovies.mapNotNullTo(mutableSetOf()) { it.collectionId }
+        val errs = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val collected = mutableListOf<PersonMovie>()
+        var page = startSaavnPage.coerceAtLeast(2)
+        var hasMore = true
+        var attempts = 0
+
+        while (attempts < 2 && collected.size < 10 && hasMore) {
+            val currentPage = page
+            val pageResult = runOnPool(
+                executor = personNetExecutor,
+                timeoutMs = 7_500L,
+                fallback = SaavnAlbumPage(emptyList(), 0, hasMore = false)
+            ) {
+                queryJioSaavnAlbumsPaged(personName, page = currentPage, pageSize = 40, errorsOut = errs)
+            }
+            if (pageResult.albums.isEmpty()) {
+                return PagedPersonMoviesResult(
+                    appended = collected,
+                    nextPage = page,
+                    hasMoreRemote = errs.isEmpty() && false,
+                    error = errs.firstOrNull()
+                )
+            }
+            for (a in pageResult.albums) {
+                val cleanTitle = SmartMetadataScanner.cleanMovieName(a.name).ifBlank { a.name }
+                val tk = "${NON_ALNUM_REGEX.replace(cleanTitle.lowercase(), "")}|${a.year ?: 0}"
+                val cid = a.collectionId.takeIf { it != 0L }
+                if ((cid != null && cid in seenCids) || tk in seenKeys || tk.length < 3) continue
+                seenKeys.add(tk)
+                if (cid != null) seenCids.add(cid)
+                collected.add(
+                    PersonMovie(
+                        title = cleanTitle,
+                        year = a.year,
+                        language = detectLangFromText("${a.genre} ${a.name}"),
+                        collectionId = cid,
+                        artworkUrl = a.artworkUrl
+                    )
+                )
+            }
+            hasMore = pageResult.hasMore
+            page++
+            attempts++
+        }
+
+        if (collected.isNotEmpty()) {
+            val merged = existingMovies + collected
+            personMoviesCache[cacheKey] = merged
+            personNetExecutor.execute { savePersonMoviesDiskCache(context, cacheKey, merged) }
+        }
+        return PagedPersonMoviesResult(
+            appended = collected,
+            nextPage = page,
+            hasMoreRemote = hasMore,
+            error = if (collected.isEmpty()) errs.firstOrNull() else null
+        )
+    }
+
+    /**
+     * Infinite active-scroll song loader for Discover Search (`Dispatchers.IO`-FREE).
+     */
+    suspend fun fetchMoreSearchTracksPage(
+        rawQuery: String,
+        languageFilter: String,
+        startSaavnPage: Int,
+        existingTracks: List<GlobalTrack>
+    ): PagedSearchTracksResult {
+        val q = rawQuery.trim()
+        if (q.isBlank()) return PagedSearchTracksResult(emptyList(), startSaavnPage, false)
+        val seenKeys = existingTracks.mapTo(mutableSetOf()) { dedupSongKey(it) }
+        val page = startSaavnPage.coerceAtLeast(2)
+        val pageResult = runOnPool(
+            executor = personNetExecutor,
+            timeoutMs = 7_500L,
+            fallback = SaavnSongPage(emptyList(), 0, hasMore = false)
+        ) {
+            queryJioSaavnSongsPaged(q, page = page, pageSize = 40)
+        }
+        val filtered = filterByLanguage(pageResult.tracks, languageFilter)
+        val appended = filtered.filter { t -> seenKeys.add(dedupSongKey(t)) }
+        return PagedSearchTracksResult(
+            appended = appended,
+            nextPage = page + 1,
+            hasMoreRemote = pageResult.hasMore
+        )
     }
 
     private fun silentAiResolveQuery(
@@ -1722,7 +1868,7 @@ Query: $query"""
                     chosen.copy(trackCount = tracks.size) to tracks
                 }
             }
-            val saavnJob = async(Dispatchers.IO) {
+            val saavnJob = async(personNetDispatcher) {
                 runBoundedAsync(6_500L, null to emptyList<GlobalTrack>()) {
                     val hits = (queryJioSaavnAlbums(saavnPrimaryQ, limit = 8) +
                         queryJioSaavnAlbums(movie.title, limit = 8))
@@ -1875,11 +2021,11 @@ Query: $query"""
      * Strict iTunes album match (with composer/year verification) -> Wikipedia poster fallback
      * (tries "<title> (<year> film)", "<title> (<lang> film)", "<title> (soundtrack)", "<title> (film)", "<title>").
      */
-    suspend fun fetchMovieArtworkUrl(movie: PersonMovie, directorHint: String? = null): String? = withContext(backgroundArtIo) {
+    suspend fun fetchMovieArtworkUrl(movie: PersonMovie, directorHint: String? = null): String? {
         val key = "${movie.title.lowercase()}|${movie.year ?: 0}|${directorHint.orEmpty().lowercase()}"
-        synchronized(movieArtUrlCache) { movieArtUrlCache[key] }?.let { return@withContext it.ifBlank { null } }
+        synchronized(movieArtUrlCache) { movieArtUrlCache[key] }?.let { return it.ifBlank { null } }
 
-        val url = movieArtSem.withPermit {
+        val url = runOnPool<String?>(artNetExecutor, 6_500L, null) {
             val normMovie = normalizeAlbumTitleForStrictMatch(movie.title)
             val searchTerms = listOfNotNull(
                 if (!directorHint.isNullOrBlank()) "${movie.title} $directorHint"
@@ -1916,9 +2062,8 @@ Query: $query"""
             }
             found
         }
-        // Cache misses too ("") so scrolling up/down never spams failed lookups!
         synchronized(movieArtUrlCache) { movieArtUrlCache[key] = url.orEmpty() }
-        url
+        return url
     }
 
     /**
@@ -2144,17 +2289,21 @@ Query: $query"""
         resultMap.values.toList()
     }
 
-    suspend fun fetchDirectorNonFilmAlbums(directorName: String): List<GlobalTrack> = withContext(Dispatchers.IO) {
+    suspend fun fetchDirectorNonFilmAlbums(directorName: String): List<GlobalTrack> = runOnPool(
+        executor = personNetExecutor,
+        timeoutMs = 10_000L,
+        fallback = emptyList()
+    ) {
         val artistIds = findArtistIds(directorName)
-        val rawTracks = coroutineScope {
-            val jobs = mutableListOf(
-                async { queryItunesSongs("$directorName Single", limit = 60, country = "IN", directorHint = directorName) },
-                async { queryItunesSongs(directorName, limit = 100, country = "IN", directorHint = directorName) }
-            )
-            artistIds.take(2).forEach { aid ->
-                jobs.add(async { lookupArtistEntities(aid, "song", 120, "IN", directorName) })
-            }
-            jobs.awaitAll().flatten()
+        val jobs = mutableListOf(
+            runCatching { personNetExecutor.submit<List<GlobalTrack>> { queryItunesSongs("$directorName Single", limit = 60, country = "IN", directorHint = directorName) } }.getOrNull(),
+            runCatching { personNetExecutor.submit<List<GlobalTrack>> { queryItunesSongs(directorName, limit = 100, country = "IN", directorHint = directorName) } }.getOrNull()
+        )
+        artistIds.take(2).forEach { aid ->
+            jobs.add(runCatching { personNetExecutor.submit<List<GlobalTrack>> { lookupArtistEntities(aid, "song", 120, "IN", directorName) } }.getOrNull())
+        }
+        val rawTracks = jobs.filterNotNull().flatMap { f ->
+            runCatching { f.get(7, java.util.concurrent.TimeUnit.SECONDS) }.getOrDefault(emptyList())
         }
         rawTracks
             .filter { t ->
@@ -2802,20 +2951,21 @@ Query: $query"""
      *  1. Apple Music IN -> US -> GB storefronts (unencrypted 30s AAC preview)
      *  2. Audius public free streaming API fallback (when Apple has no preview available)
      */
-    suspend fun findApplePreviewUrl(track: GlobalTrack): String? = withContext(Dispatchers.IO) {
-        if (!track.previewUrl.isNullOrBlank()) return@withContext track.previewUrl
-        val q = listOfNotNull(track.title, track.album.takeIf { it.isNotBlank() && !it.equals(track.title, true) }).joinToString(" ")
-        val target = track.title.lowercase().replace(Regex("""[^a-z0-9]"""), "")
-        for (region in listOf("IN", "US", "GB")) {
-            val hits = queryItunesSongs(q, limit = 8, country = region)
-            val matched = hits.firstOrNull {
-                val t = it.title.lowercase().replace(Regex("""[^a-z0-9]"""), "")
-                !it.previewUrl.isNullOrBlank() && (t == target || (target.length >= 4 && (t.contains(target) || target.contains(t))))
-            }?.previewUrl ?: hits.firstOrNull { !it.previewUrl.isNullOrBlank() }?.previewUrl
-            if (!matched.isNullOrBlank()) return@withContext matched
+    suspend fun findApplePreviewUrl(track: GlobalTrack): String? {
+        if (!track.previewUrl.isNullOrBlank()) return track.previewUrl
+        return runOnPool<String?>(personNetExecutor, 7_000L, null) {
+            val q = listOfNotNull(track.title, track.album.takeIf { it.isNotBlank() && !it.equals(track.title, true) }).joinToString(" ")
+            val target = track.title.lowercase().replace(Regex("""[^a-z0-9]"""), "")
+            for (region in listOf("IN", "US", "GB")) {
+                val hits = queryItunesSongs(q, limit = 8, country = region)
+                val matched = hits.firstOrNull {
+                    val t = it.title.lowercase().replace(Regex("""[^a-z0-9]"""), "")
+                    !it.previewUrl.isNullOrBlank() && (t == target || (target.length >= 4 && (t.contains(target) || target.contains(t))))
+                }?.previewUrl ?: hits.firstOrNull { !it.previewUrl.isNullOrBlank() }?.previewUrl
+                if (!matched.isNullOrBlank()) return@runOnPool matched
+            }
+            findAudiusFreeStreamUrl(track.title, track.artist)
         }
-        // Fallback: Audius public free music catalog (legal, unencrypted stream)
-        findAudiusFreeStreamUrl(track.title, track.artist)
     }
 
     private fun findAudiusFreeStreamUrl(title: String, artist: String): String? = runCatching {
@@ -2864,14 +3014,17 @@ Query: $query"""
 
     private val saavnAlbumIdLookup = java.util.concurrent.ConcurrentHashMap<Long, String>()
 
-    private fun queryJioSaavnAlbums(
+    private fun queryJioSaavnAlbumsPaged(
         term: String,
-        limit: Int,
+        page: Int = 1,
+        pageSize: Int = 40,
         errorsOut: MutableList<String>? = null
-    ): List<GlobalAlbum> {
+    ): SaavnAlbumPage {
         var conn: HttpURLConnection? = null
         return try {
-            val url = "https://www.jiosaavn.com/api.php?__call=search.getAlbumResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&q=${enc(term)}&p=1&n=$limit"
+            val safePage = page.coerceAtLeast(1)
+            val safeSize = pageSize.coerceIn(1, 50)
+            val url = "https://www.jiosaavn.com/api.php?__call=search.getAlbumResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&q=${enc(term)}&p=$safePage&n=$safeSize"
             conn = (URL(url).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 5000
                 readTimeout = 7000
@@ -2881,11 +3034,13 @@ Query: $query"""
             val code = conn.responseCode
             if (code !in 200..299) {
                 errorsOut?.let { synchronized(it) { if (it.size < 6) it.add("Saavn HTTP $code") } }
-                return emptyList()
+                return SaavnAlbumPage(emptyList(), 0, hasMore = false)
             }
             val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            val arr = JSONObject(body).optJSONArray("results") ?: return emptyList()
-            buildList {
+            val root = JSONObject(body)
+            val total = root.optInt("total", 0)
+            val arr = root.optJSONArray("results") ?: return SaavnAlbumPage(emptyList(), total, hasMore = false)
+            val list = buildList {
                 for (i in 0 until arr.length()) {
                     val obj = arr.optJSONObject(i) ?: continue
                     val rawId = obj.optString("id", "").trim()
@@ -2917,18 +3072,32 @@ Query: $query"""
                     )
                 }
             }
+            val hasMore = arr.length() >= 10 && safePage < 50 && (total <= 0 || safePage * arr.length() < total)
+            SaavnAlbumPage(list, total, hasMore)
         } catch (ce: kotlinx.coroutines.CancellationException) {
             throw ce
         } catch (e: Throwable) {
             errorsOut?.let { synchronized(it) { if (it.size < 6) it.add("Saavn ${e.javaClass.simpleName}: ${e.message?.take(45).orEmpty()}") } }
-            emptyList()
+            SaavnAlbumPage(emptyList(), 0, hasMore = false)
         } finally {
             runCatching { conn?.disconnect() }
         }
     }
 
-    private fun queryJioSaavnSongs(term: String, limit: Int): List<GlobalTrack> = runCatching {
-        val url = "https://www.jiosaavn.com/api.php?__call=search.getResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&q=${enc(term)}&p=1&n=$limit"
+    private fun queryJioSaavnAlbums(
+        term: String,
+        limit: Int,
+        errorsOut: MutableList<String>? = null
+    ): List<GlobalAlbum> = queryJioSaavnAlbumsPaged(term, page = 1, pageSize = limit.coerceAtMost(40), errorsOut = errorsOut).albums
+
+    private fun queryJioSaavnSongsPaged(
+        term: String,
+        page: Int = 1,
+        pageSize: Int = 40
+    ): SaavnSongPage = runCatching {
+        val safePage = page.coerceAtLeast(1)
+        val safeSize = pageSize.coerceIn(1, 50)
+        val url = "https://www.jiosaavn.com/api.php?__call=search.getResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&q=${enc(term)}&p=$safePage&n=$safeSize"
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             connectTimeout = 5000
             readTimeout = 8000
@@ -2937,18 +3106,25 @@ Query: $query"""
         }
         if (conn.responseCode !in 200..299) {
             conn.disconnect()
-            return@runCatching emptyList()
+            return@runCatching SaavnSongPage(emptyList(), 0, hasMore = false)
         }
         val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
         conn.disconnect()
-        val arr = JSONObject(body).optJSONArray("results") ?: return@runCatching emptyList()
-        buildList {
+        val root = JSONObject(body)
+        val total = root.optInt("total", 0)
+        val arr = root.optJSONArray("results") ?: return@runCatching SaavnSongPage(emptyList(), total, hasMore = false)
+        val list = buildList {
             for (i in 0 until arr.length()) {
                 val obj = arr.optJSONObject(i) ?: continue
                 parseJioSaavnTrack(obj, null)?.let { add(it) }
             }
         }
-    }.getOrDefault(emptyList())
+        val hasMore = arr.length() >= 10 && safePage < 50 && (total <= 0 || safePage * arr.length() < total)
+        SaavnSongPage(list, total, hasMore)
+    }.getOrDefault(SaavnSongPage(emptyList(), 0, hasMore = false))
+
+    private fun queryJioSaavnSongs(term: String, limit: Int): List<GlobalTrack> =
+        queryJioSaavnSongsPaged(term, page = 1, pageSize = limit.coerceAtMost(40)).tracks
 
     private fun fetchJioSaavnAlbumTracks(collectionId: Long, directorHint: String?): List<GlobalTrack> = runCatching {
         val saavnId = saavnAlbumIdLookup[collectionId]

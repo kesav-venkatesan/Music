@@ -105,6 +105,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -150,6 +151,7 @@ import com.applemusicoffline.app.ui.theme.AppleTextPrimary
 import com.applemusicoffline.app.ui.theme.AppleTextSecondary
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -204,8 +206,20 @@ class GlobalSearchSessionState {
     val searchResultsListState = LazyListState()
     val detailListState = LazyListState()
 
-    val visibleTracksLimitState = mutableStateOf(12)
-    val visibleMoviesLimitState = mutableStateOf(15)
+    val visibleTracksLimitState = mutableStateOf(20)
+    val visibleMoviesLimitState = mutableStateOf(25)
+
+    // Active-scroll infinite pagination state (movies/albums + search tracks)
+    val nextMoviesSaavnPageState = mutableStateOf(2)
+    val hasMoreRemoteMoviesState = mutableStateOf(true)
+    val isLoadingMoreMoviesState = mutableStateOf(false)
+    val loadMoreMoviesErrorState = mutableStateOf<String?>(null)
+    val pagedTailMoviesState = mutableStateOf<List<PersonMovie>>(emptyList())
+
+    val nextTracksSaavnPageState = mutableStateOf(2)
+    val hasMoreRemoteTracksState = mutableStateOf(true)
+    val isLoadingMoreTracksState = mutableStateOf(false)
+    val loadMoreTracksErrorState = mutableStateOf<String?>(null)
 }
 
 @Composable
@@ -321,6 +335,15 @@ fun GlobalSearchScreen(
     var actresses by remember { mutableStateOf(GlobalMusicClient.cachedActresses ?: GlobalMusicClient.CURATED_ACTRESSES) }
     var matchedPeople by sessionState.matchedPeopleState
     var personMovies by sessionState.personMoviesState
+    var pagedTailMovies by sessionState.pagedTailMoviesState
+    var nextMoviesSaavnPage by sessionState.nextMoviesSaavnPageState
+    var hasMoreRemoteMovies by sessionState.hasMoreRemoteMoviesState
+    var isLoadingMoreMovies by sessionState.isLoadingMoreMoviesState
+    var loadMoreMoviesError by sessionState.loadMoreMoviesErrorState
+    var nextTracksSaavnPage by sessionState.nextTracksSaavnPageState
+    var hasMoreRemoteTracks by sessionState.hasMoreRemoteTracksState
+    var isLoadingMoreTracks by sessionState.isLoadingMoreTracksState
+    var loadMoreTracksError by sessionState.loadMoreTracksErrorState
     var movieSortOrder by sessionState.movieSortOrderState
     var movieMiniFilter by sessionState.movieMiniFilterState
     var showSortMenu by remember { mutableStateOf(false) }
@@ -713,8 +736,21 @@ fun GlobalSearchScreen(
         }
     }
 
-    val filteredMovies = remember(personMovies, selectedLanguage, movieSortOrder, movieMiniFilter) {
-        GlobalMusicClient.filterAndSortMovies(personMovies, selectedLanguage, movieSortOrder, movieMiniFilter)
+    val filteredMovies = remember(personMovies, pagedTailMovies, selectedLanguage, movieSortOrder, movieMiniFilter) {
+        val baseSorted = GlobalMusicClient.filterAndSortMovies(personMovies, selectedLanguage, movieSortOrder, movieMiniFilter)
+        if (pagedTailMovies.isEmpty()) {
+            baseSorted
+        } else {
+            val baseKeys = baseSorted.mapTo(mutableSetOf()) { "${it.title.lowercase().replace(Regex("""[^a-z0-9]"""), "")}|${it.year ?: 0}" }
+            val filteredTail = pagedTailMovies.filter { m ->
+                val langOk = selectedLanguage == "All" || m.language.equals(selectedLanguage, ignoreCase = true)
+                val mf = movieMiniFilter.trim().lowercase()
+                val textOk = mf.isBlank() || m.title.lowercase().contains(mf) || (m.year?.toString()?.contains(mf) == true)
+                val k = "${m.title.lowercase().replace(Regex("""[^a-z0-9]"""), "")}|${m.year ?: 0}"
+                langOk && textOk && baseKeys.add(k)
+            }
+            baseSorted + filteredTail
+        }
     }
 
     // Key on NAME + reload nonce (NOT data class instance!) so portrait updates NEVER cancel movie loading!
@@ -737,12 +773,26 @@ fun GlobalSearchScreen(
         tracks = emptyList()
         if (isForce || personMovies.isEmpty()) {
             personMovies = emptyList()
+            pagedTailMovies = emptyList()
+            nextMoviesSaavnPage = 2
+            hasMoreRemoteMovies = true
+            isLoadingMoreMovies = false
+            loadMoreMoviesError = null
             movieMiniFilter = ""
             sessionState.moviesListState.scrollToItem(0)
-            sessionState.visibleMoviesLimitState.value = 15
+            sessionState.visibleMoviesLimitState.value = 25
         }
         loadStatusText = "Loading ${dir.name}'s movies…"
-        personLiveStage = "starting…"
+        personLiveStage = "starting · v2.3.4"
+        val watchdog = launch {
+            delay(15_000L)
+            if (isLoading && selectedDirector?.name == dir.name) {
+                isLoading = false
+                if (personMovies.isEmpty() && personLoadError == null) {
+                    personLoadError = "v2.3.4 · Timed out (>15s). Tap Retry."
+                }
+            }
+        }
         try {
             val movies = GlobalMusicClient.fetchPersonMoviesInstant(
                 personName = dir.name,
@@ -756,7 +806,7 @@ fun GlobalSearchScreen(
                     if (selectedDirector?.name == dir.name && partial.isNotEmpty()) {
                         personMovies = partial
                         isLoading = false
-                        loadStatusText = "${partial.size} movies"
+                        loadStatusText = "${partial.size} loaded"
                     }
                 },
                 onStage = { st ->
@@ -765,12 +815,13 @@ fun GlobalSearchScreen(
             )
             personMovies = movies
             personLoadError = if (movies.isEmpty()) GlobalMusicClient.lastPersonLoadError else null
-            loadStatusText = "${movies.size} movies"
+            loadStatusText = "${movies.size} loaded"
         } catch (ce: kotlinx.coroutines.CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            personLoadError = "v2.2.8 crash: ${t.javaClass.simpleName}: ${t.message?.take(60).orEmpty()}"
+            personLoadError = "v2.3.4 crash: ${t.javaClass.simpleName}: ${t.message?.take(60).orEmpty()}"
         } finally {
+            watchdog.cancel()
             isLoading = false
         }
     }
@@ -779,14 +830,11 @@ fun GlobalSearchScreen(
     LaunchedEffect(activeActorName) {
         val actor = selectedActor ?: return@LaunchedEffect
         if (actor.portraitPath == null && actor.portraitUrl == null) {
-            val f = withContext(Dispatchers.IO) {
-                com.applemusicoffline.app.data.SmartMetadataScanner.fetchDirectorPortraitCached(
-                    context,
-                    actor.wikipediaTitle ?: actor.name
-                )
-            }
+            val f = GlobalMusicClient.fetchMovieArtworkUrl(
+                PersonMovie(actor.wikipediaTitle ?: actor.name, null, "")
+            )
             if (f != null && selectedActor?.name == actor.name) {
-                selectedActor = selectedActor?.copy(portraitPath = f.absolutePath)
+                selectedActor = selectedActor?.copy(portraitUrl = f)
             }
         }
     }
@@ -809,12 +857,26 @@ fun GlobalSearchScreen(
         tracks = emptyList()
         if (isForce || personMovies.isEmpty()) {
             personMovies = emptyList()
+            pagedTailMovies = emptyList()
+            nextMoviesSaavnPage = 2
+            hasMoreRemoteMovies = true
+            isLoadingMoreMovies = false
+            loadMoreMoviesError = null
             movieMiniFilter = ""
             sessionState.moviesListState.scrollToItem(0)
-            sessionState.visibleMoviesLimitState.value = 15
+            sessionState.visibleMoviesLimitState.value = 25
         }
         loadStatusText = "Loading ${actor.name}'s movies…"
-        personLiveStage = "starting…"
+        personLiveStage = "starting · v2.3.4"
+        val watchdog = launch {
+            delay(15_000L)
+            if (isLoading && selectedActor?.name == actor.name) {
+                isLoading = false
+                if (personMovies.isEmpty() && personLoadError == null) {
+                    personLoadError = "v2.3.4 · Timed out (>15s). Tap Retry."
+                }
+            }
+        }
         try {
             val movies = GlobalMusicClient.fetchPersonMoviesInstant(
                 personName = actor.name,
@@ -828,7 +890,7 @@ fun GlobalSearchScreen(
                     if (selectedActor?.name == actor.name && partial.isNotEmpty()) {
                         personMovies = partial
                         isLoading = false
-                        loadStatusText = "${partial.size} movies"
+                        loadStatusText = "${partial.size} loaded"
                     }
                 },
                 onStage = { st ->
@@ -837,13 +899,128 @@ fun GlobalSearchScreen(
             )
             personMovies = movies
             personLoadError = if (movies.isEmpty()) GlobalMusicClient.lastPersonLoadError else null
-            loadStatusText = "${movies.size} movies"
+            loadStatusText = "${movies.size} loaded"
         } catch (ce: kotlinx.coroutines.CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            personLoadError = "v2.2.8 crash: ${t.javaClass.simpleName}: ${t.message?.take(60).orEmpty()}"
+            personLoadError = "v2.3.4 crash: ${t.javaClass.simpleName}: ${t.message?.take(60).orEmpty()}"
         } finally {
+            watchdog.cancel()
             isLoading = false
+        }
+    }
+
+    // Active-scroll loader: auto-detects when user scrolls near the bottom of movies/albums
+    // and appends the next batch locally AND from JioSaavn remote pages (`p=2, 3, 4...`).
+    fun triggerLoadMoreMovies() {
+        val personName = activeDirectorName ?: activeActorName ?: return
+        if (isLoading || isLoadingMoreMovies) return
+        val visibleLimit = sessionState.visibleMoviesLimitState.value
+        if (visibleLimit < filteredMovies.size) {
+            sessionState.visibleMoviesLimitState.value = (visibleLimit + 25).coerceAtMost(filteredMovies.size)
+            return
+        }
+        if (!hasMoreRemoteMovies || movieMiniFilter.isNotBlank()) return
+        val isActorFlag = activeActorName != null
+        val existingCombined = personMovies + pagedTailMovies
+        isLoadingMoreMovies = true
+        loadMoreMoviesError = null
+        scope.launch {
+            try {
+                val res = GlobalMusicClient.fetchMorePersonMoviesPage(
+                    personName = personName,
+                    isActor = isActorFlag,
+                    startSaavnPage = nextMoviesSaavnPage,
+                    existingMovies = existingCombined,
+                    context = context
+                )
+                if (selectedDirector?.name == personName || selectedActor?.name == personName) {
+                    if (res.appended.isNotEmpty()) {
+                        pagedTailMovies = pagedTailMovies + res.appended
+                        sessionState.visibleMoviesLimitState.value += res.appended.size.coerceAtLeast(25)
+                    }
+                    nextMoviesSaavnPage = res.nextPage
+                    hasMoreRemoteMovies = res.hasMoreRemote
+                    loadMoreMoviesError = if (res.appended.isEmpty() && res.error != null) res.error else null
+                }
+            } finally {
+                isLoadingMoreMovies = false
+            }
+        }
+    }
+
+    LaunchedEffect(activeDirectorName, activeActorName, filteredMovies.size, hasMoreRemoteMovies, isLoading, isLoadingMoreMovies, movieMiniFilter) {
+        if ((activeDirectorName == null && activeActorName == null) || isLoading) return@LaunchedEffect
+        snapshotFlow {
+            val info = sessionState.moviesListState.layoutInfo
+            val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: -1
+            val total = info.totalItemsCount
+            lastVisible to total
+        }
+            .distinctUntilChanged()
+            .collect { (lastVisible, total) ->
+                if (total > 0 && lastVisible >= (total - 5) && loadMoreMoviesError == null) {
+                    triggerLoadMoreMovies()
+                }
+            }
+    }
+
+    // Active-scroll loader for Search Results songs (`tracks`)
+    fun triggerLoadMoreTracks() {
+        val qNow = query.trim()
+        if (qNow.isBlank() || isLoading || isLoadingMoreTracks) return
+        val visibleLimit = sessionState.visibleTracksLimitState.value
+        if (visibleLimit < tracks.size) {
+            sessionState.visibleTracksLimitState.value = (visibleLimit + 20).coerceAtMost(tracks.size)
+            return
+        }
+        if (!hasMoreRemoteTracks) return
+        isLoadingMoreTracks = true
+        loadMoreTracksError = null
+        scope.launch {
+            try {
+                val res = GlobalMusicClient.fetchMoreSearchTracksPage(
+                    rawQuery = qNow,
+                    languageFilter = selectedLanguage,
+                    startSaavnPage = nextTracksSaavnPage,
+                    existingTracks = tracks
+                )
+                if (query.trim() == qNow) {
+                    if (res.appended.isNotEmpty()) {
+                        tracks = tracks + res.appended
+                        sessionState.visibleTracksLimitState.value += res.appended.size.coerceAtLeast(20)
+                    }
+                    nextTracksSaavnPage = res.nextPage
+                    hasMoreRemoteTracks = res.hasMoreRemote
+                    loadMoreTracksError = res.error
+                }
+            } finally {
+                isLoadingMoreTracks = false
+            }
+        }
+    }
+
+    LaunchedEffect(query, tracks.size, hasMoreRemoteTracks, isLoading, isLoadingMoreTracks) {
+        if (query.isBlank() || isLoading) return@LaunchedEffect
+        snapshotFlow {
+            val info = sessionState.searchResultsListState.layoutInfo
+            val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: -1
+            val total = info.totalItemsCount
+            lastVisible to total
+        }
+            .distinctUntilChanged()
+            .collect { (lastVisible, total) ->
+                if (total > 0 && lastVisible >= (total - 5) && loadMoreTracksError == null) {
+                    triggerLoadMoreTracks()
+                }
+            }
+    }
+
+    // Reset paged tail smoothly if user changes sort order explicitly
+    LaunchedEffect(movieSortOrder) {
+        if (pagedTailMovies.isNotEmpty()) {
+            personMovies = personMovies + pagedTailMovies
+            pagedTailMovies = emptyList()
         }
     }
 
@@ -873,28 +1050,42 @@ fun GlobalSearchScreen(
             sessionState.lastSearchedQueryKey = searchKey
             isLoading = true
             sessionState.searchResultsListState.scrollToItem(0)
-            sessionState.visibleTracksLimitState.value = 12
+            sessionState.visibleTracksLimitState.value = 20
+            nextTracksSaavnPage = 2
+            hasMoreRemoteTracks = true
+            isLoadingMoreTracks = false
+            loadMoreTracksError = null
             loadStatusText = "Searching…"
-            val userProfile = com.applemusicoffline.app.data.UserProfileStore.load(context)
-            val res = GlobalMusicClient.searchGlobal(
-                rawQuery = query,
-                languageFilter = selectedLanguage,
-                geminiApiKey = geminiApiKey,
-                selectedGeminiModel = selectedGeminiModel,
-                countryCode = userProfile.countryCode,
-                preferredLanguage = userProfile.preferredLanguage,
-                locationHint = userProfile.locationSummary
-            )
-            matchedPeople = res.matchedPeople
-            albums = res.albums
-            tracks = res.tracks
-            correctedQuery = res.correctedQuery
-            loadStatusText = buildString {
-                if (res.matchedPeople.isNotEmpty()) append("${res.matchedPeople.size} star · ")
-                if (res.albums.isNotEmpty()) append("${res.albums.size} albums · ")
-                append("${res.tracks.size} songs")
+            val searchWatchdog = launch {
+                delay(15_000L)
+                if (isLoading && sessionState.lastSearchedQueryKey == searchKey) {
+                    isLoading = false
+                }
             }
-            isLoading = false
+            try {
+                val userProfile = com.applemusicoffline.app.data.UserProfileStore.load(context)
+                val res = GlobalMusicClient.searchGlobal(
+                    rawQuery = query,
+                    languageFilter = selectedLanguage,
+                    geminiApiKey = geminiApiKey,
+                    selectedGeminiModel = selectedGeminiModel,
+                    countryCode = userProfile.countryCode,
+                    preferredLanguage = userProfile.preferredLanguage,
+                    locationHint = userProfile.locationSummary
+                )
+                matchedPeople = res.matchedPeople
+                albums = res.albums
+                tracks = res.tracks
+                correctedQuery = res.correctedQuery
+                loadStatusText = buildString {
+                    if (res.matchedPeople.isNotEmpty()) append("${res.matchedPeople.size} star · ")
+                    if (res.albums.isNotEmpty()) append("${res.albums.size} albums · ")
+                    append("${res.tracks.size} songs")
+                }
+            } finally {
+                searchWatchdog.cancel()
+                isLoading = false
+            }
         } else if (selectedDirector == null && selectedActor == null) {
             sessionState.lastSearchedQueryKey = null
             sessionState.loadedPersonKey = null
@@ -1553,18 +1744,44 @@ fun GlobalSearchScreen(
                                 fontSize = 13.sp
                             )
                             Text(
-                                personLiveStage.ifBlank { "Checking JioSaavn, Apple Music & Wikipedia" } + " · v2.2.8",
+                                personLiveStage.ifBlank { "Checking JioSaavn, Apple Music & Wikipedia" } + " · v2.3.4",
                                 color = AppleTextSecondary.copy(alpha = 0.65f),
                                 fontSize = 11.sp,
                                 textAlign = TextAlign.Center,
                                 modifier = Modifier.padding(horizontal = 24.dp)
                             )
+                            if (elapsedSec >= 5) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(18.dp))
+                                            .background(AppleCardElevated)
+                                            .clickable {
+                                                val msg = "v2.3.4 · ${elapsedSec}s · ${personLiveStage.ifBlank { "init" }}"
+                                                GlobalMusicClient.copyToClipboard(context, "Discover Diagnostic", msg)
+                                                Toast.makeText(context, "Diagnostic copied", Toast.LENGTH_SHORT).show()
+                                            }
+                                            .padding(horizontal = 14.dp, vertical = 7.dp)
+                                    ) {
+                                        Text("Copy Status", color = AppleTextSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(18.dp))
+                                            .background(AppleRed.copy(alpha = 0.22f))
+                                            .clickable { isLoading = false }
+                                            .padding(horizontal = 14.dp, vertical = 7.dp)
+                                    ) {
+                                        Text("Stop", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+                            }
                         }
                     }
                 } else if (filteredMovies.isEmpty()) {
                     val diagText = personLoadError?.takeIf { it.isNotBlank() }
                         ?: GlobalMusicClient.lastPersonLoadSummary.takeIf { it.isNotBlank() }
-                        ?: "v2.2.8 · No response details"
+                        ?: "v2.3.4 · No response details"
                     Box(Modifier.weight(1f).fillMaxWidth().padding(28.dp), contentAlignment = Alignment.Center) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             Text(
@@ -1680,7 +1897,10 @@ fun GlobalSearchScreen(
 
                         val visibleMoviesLimit = sessionState.visibleMoviesLimitState.value
                         val shownMovies = filteredMovies.take(visibleMoviesLimit)
-                        itemsIndexed(shownMovies, key = { idx, m -> "pm_${m.title}_${m.year}_$idx" }) { _, movie ->
+                        itemsIndexed(
+                            shownMovies,
+                            key = { idx, m -> "pm_${m.collectionId ?: 0}_${m.title.lowercase().replace(Regex("""[^a-z0-9]"""), "")}_${m.year ?: 0}_$idx" }
+                        ) { _, movie ->
                             // Use real Apple Music artwork URL instantly when available, else lazy-fetch poster!
                             var coverUrl by remember(movie.title, movie.year, movie.artworkUrl) { mutableStateOf(movie.artworkUrl) }
                             LaunchedEffect(movie.title, movie.year, selectedDirector?.name, movie.artworkUrl) {
@@ -1750,32 +1970,72 @@ fun GlobalSearchScreen(
                                 modifier = Modifier.padding(start = 82.dp, end = 16.dp)
                             )
                         }
-                        if (filteredMovies.size > sessionState.visibleMoviesLimitState.value) {
+                        val hasMoreLocalMovies = filteredMovies.size > sessionState.visibleMoviesLimitState.value
+                        if (isLoadingMoreMovies || hasMoreLocalMovies || (hasMoreRemoteMovies && movieMiniFilter.isBlank())) {
                             item(key = "load_more_movies") {
-                                val rem = filteredMovies.size - sessionState.visibleMoviesLimitState.value
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(top = 18.dp, bottom = 12.dp),
+                                        .padding(vertical = 18.dp),
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    Row(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(22.dp))
-                                            .background(Color(0xFF1F1F24))
-                                            .border(0.6.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(22.dp))
-                                            .clickable { sessionState.visibleMoviesLimitState.value += 20 }
-                                            .padding(horizontal = 20.dp, vertical = 10.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        Text(
-                                            "Load More ($rem more)",
-                                            color = Color.White,
-                                            fontSize = 13.sp,
-                                            fontWeight = FontWeight.SemiBold
-                                        )
+                                    if (loadMoreMoviesError != null) {
+                                        Row(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(22.dp))
+                                                .background(Color(0xFF1F1F24))
+                                                .border(0.6.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(22.dp))
+                                                .clickable {
+                                                    loadMoreMoviesError = null
+                                                    triggerLoadMoreMovies()
+                                                }
+                                                .padding(horizontal = 18.dp, vertical = 9.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Icon(Icons.Rounded.Refresh, null, tint = AppleRed, modifier = Modifier.size(16.dp))
+                                            Text(
+                                                "Tap to load more",
+                                                color = Color.White,
+                                                fontSize = 12.5.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                        }
+                                    } else {
+                                        Row(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(20.dp))
+                                                .clickable { triggerLoadMoreMovies() }
+                                                .padding(horizontal = 16.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                        ) {
+                                            CircularProgressIndicator(
+                                                color = AppleRed,
+                                                strokeWidth = 2.dp,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                            Text(
+                                                "Loading more…",
+                                                color = AppleTextSecondary,
+                                                fontSize = 12.5.sp,
+                                                fontWeight = FontWeight.Medium
+                                            )
+                                        }
                                     }
+                                }
+                            }
+                        } else if (filteredMovies.isNotEmpty()) {
+                            item(key = "all_movies_loaded") {
+                                Box(
+                                    modifier = Modifier.fillMaxWidth().padding(vertical = 16.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        "All ${filteredMovies.size} loaded",
+                                        color = AppleTextSecondary.copy(alpha = 0.65f),
+                                        fontSize = 11.5.sp
+                                    )
                                 }
                             }
                         }
@@ -2217,31 +2477,37 @@ fun GlobalSearchScreen(
                                 modifier = Modifier.padding(start = 82.dp, end = 16.dp)
                             )
                         }
-                        if (tracks.size > sessionState.visibleTracksLimitState.value) {
+                        val hasMoreLocalTracks = tracks.size > sessionState.visibleTracksLimitState.value
+                        if (isLoadingMoreTracks || hasMoreLocalTracks || hasMoreRemoteTracks) {
                             item(key = "load_more_tracks") {
-                                val rem = tracks.size - sessionState.visibleTracksLimitState.value
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(top = 18.dp, bottom = 12.dp),
+                                        .padding(vertical = 18.dp),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Row(
                                         modifier = Modifier
-                                            .clip(RoundedCornerShape(22.dp))
-                                            .background(Color(0xFF1F1F24))
-                                            .border(0.6.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(22.dp))
-                                            .clickable { sessionState.visibleTracksLimitState.value += 15 }
-                                            .padding(horizontal = 20.dp, vertical = 10.dp),
+                                            .clip(RoundedCornerShape(20.dp))
+                                            .clickable {
+                                                loadMoreTracksError = null
+                                                triggerLoadMoreTracks()
+                                            }
+                                            .padding(horizontal = 16.dp, vertical = 8.dp),
                                         verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                                     ) {
-                                        Text(
-                                            "Load More ($rem more)",
-                                            color = Color.White,
-                                            fontSize = 13.sp,
-                                            fontWeight = FontWeight.SemiBold
-                                        )
+                                        if (loadMoreTracksError != null) {
+                                            Icon(Icons.Rounded.Refresh, null, tint = AppleRed, modifier = Modifier.size(16.dp))
+                                            Text("Tap to load more songs", color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                                        } else {
+                                            CircularProgressIndicator(
+                                                color = AppleRed,
+                                                strokeWidth = 2.dp,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                            Text("Loading more songs…", color = AppleTextSecondary, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+                                        }
                                     }
                                 }
                             }
