@@ -1086,7 +1086,7 @@ object GlobalMusicClient {
         // 1. RAM cache (instant <1ms)
         if (!forceRefresh) {
             personMoviesCache[cacheKey]?.takeIf { it.isNotEmpty() }?.let {
-                lastPersonLoadSummary = "v2.3.4 · RAM cache (${it.size})"
+                lastPersonLoadSummary = "v2.3.5 · RAM cache (${it.size})"
                 return it
             }
             // 2. Disk cache on dedicated daemon thread (max 1.5s, never touches Dispatchers.IO!)
@@ -1104,7 +1104,7 @@ object GlobalMusicClient {
                     val disk = runCatching { diskFuture.get() }.getOrNull()
                     if (!disk.isNullOrEmpty()) {
                         personMoviesCache[cacheKey] = disk
-                        lastPersonLoadSummary = "v2.3.4 · Disk cache (${disk.size})"
+                        lastPersonLoadSummary = "v2.3.5 · Disk cache (${disk.size})"
                         return disk
                     }
                 } else {
@@ -1409,7 +1409,7 @@ object GlobalMusicClient {
         }
         errors.addAll(wikiErrs)
 
-        lastPersonLoadSummary = "v2.3.4 · S=$saavnStatus · A=$appleStatus · W=$wikiStatus"
+        lastPersonLoadSummary = "v2.3.5 · S=$saavnStatus · A=$appleStatus · W=$wikiStatus"
         var cleaned = buildCombinedSnapshot()
 
         // Optional silent Gemini fallback ONLY if all web sources returned < 4 items

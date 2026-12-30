@@ -510,7 +510,7 @@ fun GlobalSearchScreen(
         activeDetailMovieRef = null
         activeDetailTrack = track
         activeAlbumTracks = emptyList()
-        scope.launch { sessionState.detailListState.scrollToItem(0) }
+        runCatching { sessionState.detailListState.requestScrollToItem(0) }
         if (track.collectionId != 0L) {
             scope.launch {
                 isLoadingAlbumTracks = true
@@ -527,7 +527,7 @@ fun GlobalSearchScreen(
         activeDetailAlbum = album
         activeAlbumTracks = emptyList()
         scope.launch {
-            sessionState.detailListState.scrollToItem(0)
+            runCatching { sessionState.detailListState.requestScrollToItem(0) }
             isLoadingAlbumTracks = true
             try {
                 var list = if (album.collectionId != 0L) {
@@ -562,7 +562,7 @@ fun GlobalSearchScreen(
         )
         activeAlbumTracks = emptyList()
         scope.launch {
-            sessionState.detailListState.scrollToItem(0)
+            runCatching { sessionState.detailListState.requestScrollToItem(0) }
             isLoadingAlbumTracks = true
             val list = GlobalMusicClient.fetchDirectorNonFilmAlbums(directorName)
             activeAlbumTracks = list
@@ -588,7 +588,7 @@ fun GlobalSearchScreen(
         )
         activeAlbumTracks = emptyList()
         scope.launch {
-            sessionState.detailListState.scrollToItem(0)
+            runCatching { sessionState.detailListState.requestScrollToItem(0) }
             isLoadingAlbumTracks = true
             try {
                 val (foundAlbum, foundTracks) = GlobalMusicClient.fetchMovieSoundtrack(movie, personHint)
@@ -684,7 +684,7 @@ fun GlobalSearchScreen(
             correctedQuery = null
             loadStatusText = ""
             isLoading = false
-            sessionState.homeListState.scrollToItem(0)
+            runCatching { sessionState.homeListState.requestScrollToItem(0) }
         }
     }
 
@@ -779,17 +779,17 @@ fun GlobalSearchScreen(
             isLoadingMoreMovies = false
             loadMoreMoviesError = null
             movieMiniFilter = ""
-            sessionState.moviesListState.scrollToItem(0)
+            runCatching { sessionState.moviesListState.requestScrollToItem(0) }
             sessionState.visibleMoviesLimitState.value = 25
         }
         loadStatusText = "Loading ${dir.name}'s movies…"
-        personLiveStage = "starting · v2.3.4"
+        personLiveStage = "starting · v2.3.5"
         val watchdog = launch {
             delay(15_000L)
             if (isLoading && selectedDirector?.name == dir.name) {
                 isLoading = false
                 if (personMovies.isEmpty() && personLoadError == null) {
-                    personLoadError = "v2.3.4 · Timed out (>15s). Tap Retry."
+                    personLoadError = "v2.3.5 · Timed out (>15s). Tap Retry."
                 }
             }
         }
@@ -819,7 +819,7 @@ fun GlobalSearchScreen(
         } catch (ce: kotlinx.coroutines.CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            personLoadError = "v2.3.4 crash: ${t.javaClass.simpleName}: ${t.message?.take(60).orEmpty()}"
+            personLoadError = "v2.3.5 crash: ${t.javaClass.simpleName}: ${t.message?.take(60).orEmpty()}"
         } finally {
             watchdog.cancel()
             isLoading = false
@@ -863,17 +863,17 @@ fun GlobalSearchScreen(
             isLoadingMoreMovies = false
             loadMoreMoviesError = null
             movieMiniFilter = ""
-            sessionState.moviesListState.scrollToItem(0)
+            runCatching { sessionState.moviesListState.requestScrollToItem(0) }
             sessionState.visibleMoviesLimitState.value = 25
         }
         loadStatusText = "Loading ${actor.name}'s movies…"
-        personLiveStage = "starting · v2.3.4"
+        personLiveStage = "starting · v2.3.5"
         val watchdog = launch {
             delay(15_000L)
             if (isLoading && selectedActor?.name == actor.name) {
                 isLoading = false
                 if (personMovies.isEmpty() && personLoadError == null) {
-                    personLoadError = "v2.3.4 · Timed out (>15s). Tap Retry."
+                    personLoadError = "v2.3.5 · Timed out (>15s). Tap Retry."
                 }
             }
         }
@@ -903,7 +903,7 @@ fun GlobalSearchScreen(
         } catch (ce: kotlinx.coroutines.CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            personLoadError = "v2.3.4 crash: ${t.javaClass.simpleName}: ${t.message?.take(60).orEmpty()}"
+            personLoadError = "v2.3.5 crash: ${t.javaClass.simpleName}: ${t.message?.take(60).orEmpty()}"
         } finally {
             watchdog.cancel()
             isLoading = false
@@ -1049,7 +1049,7 @@ fun GlobalSearchScreen(
             delay(420L)
             sessionState.lastSearchedQueryKey = searchKey
             isLoading = true
-            sessionState.searchResultsListState.scrollToItem(0)
+            runCatching { sessionState.searchResultsListState.requestScrollToItem(0) }
             sessionState.visibleTracksLimitState.value = 20
             nextTracksSaavnPage = 2
             hasMoreRemoteTracks = true
@@ -1744,7 +1744,7 @@ fun GlobalSearchScreen(
                                 fontSize = 13.sp
                             )
                             Text(
-                                personLiveStage.ifBlank { "Checking JioSaavn, Apple Music & Wikipedia" } + " · v2.3.4",
+                                personLiveStage.ifBlank { "Checking JioSaavn, Apple Music & Wikipedia" } + " · v2.3.5",
                                 color = AppleTextSecondary.copy(alpha = 0.65f),
                                 fontSize = 11.sp,
                                 textAlign = TextAlign.Center,
@@ -1757,7 +1757,7 @@ fun GlobalSearchScreen(
                                             .clip(RoundedCornerShape(18.dp))
                                             .background(AppleCardElevated)
                                             .clickable {
-                                                val msg = "v2.3.4 · ${elapsedSec}s · ${personLiveStage.ifBlank { "init" }}"
+                                                val msg = "v2.3.5 · ${elapsedSec}s · ${personLiveStage.ifBlank { "init" }}"
                                                 GlobalMusicClient.copyToClipboard(context, "Discover Diagnostic", msg)
                                                 Toast.makeText(context, "Diagnostic copied", Toast.LENGTH_SHORT).show()
                                             }
@@ -1781,7 +1781,7 @@ fun GlobalSearchScreen(
                 } else if (filteredMovies.isEmpty()) {
                     val diagText = personLoadError?.takeIf { it.isNotBlank() }
                         ?: GlobalMusicClient.lastPersonLoadSummary.takeIf { it.isNotBlank() }
-                        ?: "v2.3.4 · No response details"
+                        ?: "v2.3.5 · No response details"
                     Box(Modifier.weight(1f).fillMaxWidth().padding(28.dp), contentAlignment = Alignment.Center) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             Text(
