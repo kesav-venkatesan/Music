@@ -543,7 +543,12 @@ fun GlobalSearchScreen(
                 // Fallback to parallel iTunes + JioSaavn movie soundtrack search if lookup returned empty/single!
                 if (list.isEmpty()) {
                     val m = PersonMovie(album.name, album.year, album.genre)
-                    val (foundAlb, foundTracks) = GlobalMusicClient.fetchMovieSoundtrack(m, album.artist.takeIf { it.isNotBlank() })
+                    val (foundAlb, foundTracks) = GlobalMusicClient.fetchMovieSoundtrack(
+                        m,
+                        album.artist.takeIf { it.isNotBlank() },
+                        geminiApiKey = geminiApiKey,
+                        selectedGeminiModel = selectedGeminiModel
+                    )
                     if (foundAlb != null && foundTracks.isNotEmpty()) activeDetailAlbum = foundAlb
                     list = foundTracks
                 }
@@ -584,7 +589,7 @@ fun GlobalSearchScreen(
         }
     }
 
-    fun openMovieFromList(movie: PersonMovie, personHint: String?) {
+    fun openMovieFromList(movie: PersonMovie, personHint: String?, initialArtUrl: String? = null) {
         activeDetailTrack = null
         activeDetailMovieRef = movie to personHint
         activeDetailAlbum = GlobalAlbum(
@@ -594,14 +599,19 @@ fun GlobalSearchScreen(
             year = movie.year,
             genre = movie.language,
             trackCount = 0,
-            artworkUrl = movie.artworkUrl
+            artworkUrl = initialArtUrl ?: movie.artworkUrl
         )
         activeAlbumTracks = emptyList()
         scope.launch {
             runCatching { sessionState.detailListState.requestScrollToItem(0) }
             isLoadingAlbumTracks = true
             try {
-                val (foundAlbum, foundTracks) = GlobalMusicClient.fetchMovieSoundtrack(movie, personHint)
+                val (foundAlbum, foundTracks) = GlobalMusicClient.fetchMovieSoundtrack(
+                    movie,
+                    personHint,
+                    geminiApiKey = geminiApiKey,
+                    selectedGeminiModel = selectedGeminiModel
+                )
                 if (foundAlbum != null) {
                     activeDetailAlbum = foundAlbum
                 }
@@ -627,7 +637,12 @@ fun GlobalSearchScreen(
                     activeDetailAlbum = detailAlb.copy(trackCount = list.size, artworkUrl = list.firstOrNull()?.artworkUrl)
                 }
                 movieRef != null -> {
-                    val (foundAlbum, foundTracks) = GlobalMusicClient.fetchMovieSoundtrack(movieRef.first, movieRef.second)
+                    val (foundAlbum, foundTracks) = GlobalMusicClient.fetchMovieSoundtrack(
+                        movieRef.first,
+                        movieRef.second,
+                        geminiApiKey = geminiApiKey,
+                        selectedGeminiModel = selectedGeminiModel
+                    )
                     if (foundAlbum != null) activeDetailAlbum = foundAlbum
                     activeAlbumTracks = foundTracks
                 }
@@ -639,7 +654,12 @@ fun GlobalSearchScreen(
                 }
                 detailAlb != null -> {
                     val m = PersonMovie(detailAlb.name, detailAlb.year, detailAlb.genre)
-                    val (foundAlbum, foundTracks) = GlobalMusicClient.fetchMovieSoundtrack(m, detailAlb.artist.takeIf { it.isNotBlank() })
+                    val (foundAlbum, foundTracks) = GlobalMusicClient.fetchMovieSoundtrack(
+                        m,
+                        detailAlb.artist.takeIf { it.isNotBlank() },
+                        geminiApiKey = geminiApiKey,
+                        selectedGeminiModel = selectedGeminiModel
+                    )
                     if (foundAlbum != null) activeDetailAlbum = foundAlbum
                     activeAlbumTracks = foundTracks
                 }
@@ -839,13 +859,13 @@ fun GlobalSearchScreen(
             sessionState.visibleMoviesLimitState.value = 25
         }
         loadStatusText = "Loading ${dir.name}'s movies…"
-        personLiveStage = "starting · v2.3.8"
+        personLiveStage = "starting · v2.3.9"
         val watchdog = launch {
             delay(15_000L)
             if (isLoading && selectedDirector?.name == dir.name) {
                 isLoading = false
                 if (personMovies.isEmpty() && personLoadError == null) {
-                    personLoadError = "v2.3.8 · Timed out (>15s). Tap Retry."
+                    personLoadError = "v2.3.9 · Timed out (>15s). Tap Retry."
                 }
             }
         }
@@ -876,7 +896,7 @@ fun GlobalSearchScreen(
         } catch (ce: kotlinx.coroutines.CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            personLoadError = "v2.3.8 crash: ${t.javaClass.simpleName}: ${t.message?.take(60).orEmpty()}"
+            personLoadError = "v2.3.9 crash: ${t.javaClass.simpleName}: ${t.message?.take(60).orEmpty()}"
         } finally {
             watchdog.cancel()
             isLoading = false
@@ -924,13 +944,13 @@ fun GlobalSearchScreen(
             sessionState.visibleMoviesLimitState.value = 25
         }
         loadStatusText = "Loading ${actor.name}'s movies…"
-        personLiveStage = "starting · v2.3.8"
+        personLiveStage = "starting · v2.3.9"
         val watchdog = launch {
             delay(15_000L)
             if (isLoading && selectedActor?.name == actor.name) {
                 isLoading = false
                 if (personMovies.isEmpty() && personLoadError == null) {
-                    personLoadError = "v2.3.8 · Timed out (>15s). Tap Retry."
+                    personLoadError = "v2.3.9 · Timed out (>15s). Tap Retry."
                 }
             }
         }
@@ -961,7 +981,7 @@ fun GlobalSearchScreen(
         } catch (ce: kotlinx.coroutines.CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            personLoadError = "v2.3.8 crash: ${t.javaClass.simpleName}: ${t.message?.take(60).orEmpty()}"
+            personLoadError = "v2.3.9 crash: ${t.javaClass.simpleName}: ${t.message?.take(60).orEmpty()}"
         } finally {
             watchdog.cancel()
             isLoading = false
@@ -1870,7 +1890,7 @@ fun GlobalSearchScreen(
                                 fontSize = 13.sp
                             )
                             Text(
-                                personLiveStage.ifBlank { "Checking Apple Music & Wikipedia" } + " · v2.3.8",
+                                personLiveStage.ifBlank { "Checking Apple Music & Wikipedia" } + " · v2.3.9",
                                 color = AppleTextSecondary.copy(alpha = 0.65f),
                                 fontSize = 11.sp,
                                 textAlign = TextAlign.Center,
@@ -1883,7 +1903,7 @@ fun GlobalSearchScreen(
                                             .clip(RoundedCornerShape(18.dp))
                                             .background(AppleCardElevated)
                                             .clickable {
-                                                val msg = "v2.3.8 · ${elapsedSec}s · ${personLiveStage.ifBlank { "init" }}"
+                                                val msg = "v2.3.9 · ${elapsedSec}s · ${personLiveStage.ifBlank { "init" }}"
                                                 GlobalMusicClient.copyToClipboard(context, "Discover Diagnostic", msg)
                                                 Toast.makeText(context, "Diagnostic copied", Toast.LENGTH_SHORT).show()
                                             }
@@ -1907,7 +1927,7 @@ fun GlobalSearchScreen(
                 } else if (filteredMovies.isEmpty()) {
                     val diagText = personLoadError?.takeIf { it.isNotBlank() }
                         ?: GlobalMusicClient.lastPersonLoadSummary.takeIf { it.isNotBlank() }
-                        ?: "v2.3.8 · No response details"
+                        ?: "v2.3.9 · No response details"
                     Box(Modifier.weight(1f).fillMaxWidth().padding(28.dp), contentAlignment = Alignment.Center) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             Text(
@@ -2053,7 +2073,7 @@ fun GlobalSearchScreen(
                                                 )
                                             )
                                         } else {
-                                            openMovieFromList(movie, personHint)
+                                            openMovieFromList(movie, personHint, initialArtUrl = coverUrl)
                                         }
                                     }
                                     .padding(horizontal = 16.dp, vertical = 10.dp),

@@ -79,7 +79,8 @@ class DiscoverPipelineTest {
             Triple("Badri", 2001, listOf("Travelling Soldier", "Ennoda Laila", "Kalakal")),
             Triple("Friends", 2001, listOf("Thendral Varum", "Manjal Poosum", "Kuyil")),
             Triple("Azhagiya Tamil Magan", 2007, listOf("Ella Pugazhum", "Valayapatti", "Ponmagal")),
-            Triple("The Greatest of All Time", 2024, listOf("Whistle Podu", "Chinna Chinna", "Spark", "Matta"))
+            Triple("The Greatest of All Time", 2024, listOf("Whistle Podu", "Chinna Chinna", "Spark", "Matta")),
+            Triple("Minsara Kanna", 1999, listOf("Oodha Oodha", "Boy Frienda", "Un Per Solla", "Theemukka", "Oh Uncle"))
         )
         var failures = mutableListOf<String>()
         for ((title, fallbackYr, expectedAny) in vijayChecks) {
@@ -94,6 +95,9 @@ class DiscoverPipelineTest {
             if (tracks.isEmpty()) failures.add("$title soundtrack empty")
             if (tracks.any { it.previewUrl.isNullOrBlank() }) failures.add("$title missing previewUrl")
             if (title.equals("Nanban", true) && alb?.name.orEmpty().contains("Oruvan", true)) failures.add("$title matched Nanban Oruvan")
+            if (title.equals("Minsara Kanna", true) && tracks.any { it.title.equals("Minsara Kanna", true) || it.artist.contains("Srinivaas", true) }) {
+                failures.add("Minsara Kanna leaked Padayappa song! tracks=[${tracks.map { "${it.title}(${it.artist})" }}]")
+            }
             val matchedExpected = expectedAny.any { exp -> tracks.any { it.title.contains(exp, ignoreCase = true) } }
             if (!matchedExpected) failures.add("$title WRONG songs: album='${alb?.name}' (${alb?.genre}) tracks=[${tracks.map { it.title }}]")
         }
