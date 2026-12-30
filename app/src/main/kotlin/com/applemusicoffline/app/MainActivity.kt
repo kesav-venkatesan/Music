@@ -1295,6 +1295,8 @@ private fun AppleMusicOfflineApp(vm: MusicViewModel) {
         com.applemusicoffline.app.ui.components.TelegramRealAudioQuerySheet(
             track = qTrack,
             botUsername = activeBot,
+            geminiApiKey = ui.geminiApiKey,
+            selectedGeminiModel = ui.selectedGeminiModel,
             onSearch = { builtQuery -> vm.submitTgQueryToBot(qTrack, builtQuery) },
             onOpenTelegramChat = { builtQuery ->
                 vm.closeTgQueryBuilder()

@@ -47,6 +47,15 @@ data class GlobalTrack(
     val musicDirectorHint: String? = null
 )
 
+data class VerifiedTrackResult(
+    val correctedTrack: GlobalTrack,
+    val language: String?,
+    val searchQuery: String,
+    val summary: String,
+    val changed: Boolean,
+    val usedAi: Boolean
+)
+
 data class GlobalAlbum(
     val collectionId: Long,
     val name: String,
@@ -2207,6 +2216,170 @@ Query: $query"""
         }
         parsed.maxByOrNull { it.score }?.meta ?: WikiMovieMeta(null, emptyList(), null)
     }.getOrDefault(WikiMovieMeta(null, emptyList(), null))
+
+    /**
+     * Verifies and corrects a song's title, singers, movie/album, music director, year, language,
+     * and Telegram bot search query using the movie's official Wikipedia tracklist + Gemini AI.
+     * Handles lyric-line / alternate Apple Music titles (e.g. inside "Pokkiri" resolving to the
+     * official soundtrack title + full verified metadata).
+     */
+    suspend fun verifyAndCorrectTrackWithAi(
+        track: GlobalTrack,
+        userQuery: String,
+        geminiApiKey: String,
+        selectedGeminiModel: String = SmartMetadataScanner.MODEL_AUTO
+    ): VerifiedTrackResult = runOnPool(
+        executor = personNetExecutor,
+        timeoutMs = 14_000L,
+        fallback = VerifiedTrackResult(
+            correctedTrack = track,
+            language = null,
+            searchQuery = userQuery.trim().ifBlank { track.title },
+            summary = "Verification timed out. Try again.",
+            changed = false,
+            usedAi = false
+        )
+    ) {
+        val cleanAlbum = SmartMetadataScanner.cleanMovieName(track.album).ifBlank { track.album.trim() }
+        val wikiMeta = if (cleanAlbum.length >= 2) {
+            fetchWikipediaMovieMeta(PersonMovie(cleanAlbum, track.year, ""))
+        } else WikiMovieMeta(null, emptyList(), null)
+
+        val modelsToTry = if (selectedGeminiModel.isNotBlank() && selectedGeminiModel != SmartMetadataScanner.MODEL_AUTO) {
+            listOf(selectedGeminiModel)
+        } else {
+            SmartMetadataScanner.FREE_GEMINI_MODELS.take(2)
+        }
+
+        if (geminiApiKey.isNotBlank()) {
+            val qText = userQuery.trim().ifBlank { track.title }
+            val trackListLine = if (wikiMeta.trackTitles.isNotEmpty()) {
+                wikiMeta.trackTitles.joinToString(", ")
+            } else "(not available)"
+            val prompt = """
+You are verifying an Indian/global movie song for a Telegram music bot search.
+Check whether the user's query or Apple Music title is a partial title, alternate spelling, transliteration, or lyric line instead of the official movie soundtrack title.
+Verify ALL fields against the movie/playlist name: official song title, official singers/artist, official movie/album, official music director, official release year, and language.
+
+Input:
+- User query: "$qText"
+- Apple Music title: "${track.title}"
+- Movie / Playlist: "$cleanAlbum"
+- Current artist / singers: "${track.artist}"
+- Current music director: "${track.musicDirectorHint ?: wikiMeta.composer ?: "unknown"}"
+- Current year: "${track.year ?: "unknown"}"
+- Official Wikipedia composer: "${wikiMeta.composer ?: "unknown"}"
+- Official Wikipedia tracklist for this movie: $trackListLine
+
+Rules:
+- If the user query or lyric matches a specific official song from this movie, replace title with that EXACT official soundtrack title (keeping standard transliteration used on music platforms).
+- Verify and fix singers, musicDirector, album (movie name only, no OST/soundtrack suffix), year, and language (one of: Tamil, Telugu, Malayalam, Kannada, Hindi, English, or empty).
+- Build `searchQuery`: clean short Telegram bot query containing the official song title + movie name (no extra words like "From", "OST", "Soundtrack").
+- Return ONLY a raw JSON object with no markdown:
+{"title":"...","artist":"...","album":"...","year":2007,"musicDirector":"...","language":"Tamil","searchQuery":"...","note":"short explanation"}
+""".trimIndent()
+
+            for (model in modelsToTry) {
+                val parsed = runCatching {
+                    val payload = JSONObject().apply {
+                        put("contents", org.json.JSONArray().put(JSONObject().apply {
+                            put("parts", org.json.JSONArray().put(JSONObject().put("text", prompt)))
+                        }))
+                    }.toString()
+                    val conn = (URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=${enc(geminiApiKey.trim())}").openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"; doOutput = true; connectTimeout = 5000; readTimeout = 9000
+                        setRequestProperty("Content-Type", "application/json")
+                    }
+                    OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(payload) }
+                    if (conn.responseCode !in 200..299) {
+                        conn.disconnect(); return@runCatching null
+                    }
+                    val resp = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                    conn.disconnect()
+                    val text = JSONObject(resp).optJSONArray("candidates")?.optJSONObject(0)
+                        ?.optJSONObject("content")?.optJSONArray("parts")?.optJSONObject(0)
+                        ?.optString("text", "").orEmpty()
+                    val s = text.indexOf('{')
+                    val e = text.lastIndexOf('}')
+                    if (s < 0 || e <= s) return@runCatching null
+                    val o = JSONObject(text.substring(s, e + 1))
+                    val newTitle = o.optString("title", "").trim().ifBlank { track.title }
+                    val newArtist = o.optString("artist", "").trim().ifBlank { track.artist }
+                    val newAlbum = o.optString("album", "").trim().ifBlank { cleanAlbum.ifBlank { track.album } }
+                    val newYear = o.optInt("year", 0).takeIf { it in 1940..2030 } ?: track.year
+                    val newDir = o.optString("musicDirector", "").trim()
+                        .takeIf { it.isNotBlank() && !it.equals("unknown", true) }
+                        ?: wikiMeta.composer ?: track.musicDirectorHint
+                    val newLang = o.optString("language", "").trim()
+                        .takeIf { it in listOf("Tamil", "Telugu", "Malayalam", "Kannada", "Hindi", "English") }
+                    val newQuery = o.optString("searchQuery", "").trim()
+                        .ifBlank { listOf(newTitle, newAlbum).filter { it.isNotBlank() }.joinToString(" ") }
+                    val note = o.optString("note", "").trim()
+                    val updated = track.copy(
+                        title = newTitle,
+                        artist = newArtist,
+                        album = newAlbum,
+                        year = newYear,
+                        genre = newLang ?: track.genre,
+                        musicDirectorHint = newDir
+                    )
+                    val changed = updated.title != track.title ||
+                        updated.artist != track.artist ||
+                        updated.album != track.album ||
+                        updated.year != track.year ||
+                        updated.musicDirectorHint != track.musicDirectorHint ||
+                        !newQuery.equals(qText, ignoreCase = true)
+                    val summary = buildString {
+                        append(if (changed) "Updated: " else "Verified: ")
+                        append(newTitle)
+                        if (newAlbum.isNotBlank()) append(" · $newAlbum")
+                        if (newYear != null) append(" ($newYear)")
+                        if (note.isNotBlank() && note.length <= 70) append("\n$note")
+                    }
+                    VerifiedTrackResult(
+                        correctedTrack = updated,
+                        language = newLang,
+                        searchQuery = newQuery,
+                        summary = summary,
+                        changed = changed,
+                        usedAi = true
+                    )
+                }.getOrNull()
+                if (parsed != null) return@runOnPool parsed
+            }
+        }
+
+        // Fallback (no Gemini key or Gemini unreachable): match against official Wikipedia soundtrack tracklist
+        val qPhon = southIndianPhoneticKey(userQuery.ifBlank { track.title })
+        val matchedWikiTitle = wikiMeta.trackTitles.firstOrNull { wt ->
+            val wk = southIndianPhoneticKey(wt)
+            wk.length >= 4 && (wk == qPhon || wk.contains(qPhon) || qPhon.contains(wk) ||
+                (wk.length >= 6 && qPhon.length >= 6 && smallEditDistance(wk, qPhon, 2)))
+        }
+        val finalTitle = matchedWikiTitle ?: track.title
+        val finalDir = wikiMeta.composer ?: track.musicDirectorHint
+        val updated = track.copy(title = finalTitle, musicDirectorHint = finalDir)
+        val newQuery = listOf(finalTitle, cleanAlbum).filter { it.isNotBlank() }.joinToString(" ")
+        val changed = updated != track || !newQuery.equals(userQuery.trim(), ignoreCase = true)
+        val summary = when {
+            geminiApiKey.isBlank() && matchedWikiTitle != null ->
+                "Matched tracklist: $finalTitle${if (cleanAlbum.isNotBlank()) " · $cleanAlbum" else ""} (Add Gemini key in Settings for lyric/AI matching)"
+            geminiApiKey.isBlank() ->
+                "Add a Gemini key in Settings so AI can verify lyric lines & alternate titles."
+            matchedWikiTitle != null ->
+                "Matched official tracklist: $finalTitle"
+            else ->
+                "Could not verify automatically — edit manually or retry."
+        }
+        VerifiedTrackResult(
+            correctedTrack = updated,
+            language = null,
+            searchQuery = newQuery,
+            summary = summary,
+            changed = changed,
+            usedAi = false
+        )
+    }
 
     private fun silentAiPickBestAlbumId(
         movie: PersonMovie,

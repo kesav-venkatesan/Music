@@ -57,6 +57,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Album
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudQueue
@@ -859,13 +860,13 @@ fun GlobalSearchScreen(
             sessionState.visibleMoviesLimitState.value = 25
         }
         loadStatusText = "Loading ${dir.name}'s movies…"
-        personLiveStage = "starting · v2.4.0"
+        personLiveStage = "starting · v2.4.1"
         val watchdog = launch {
             delay(15_000L)
             if (isLoading && selectedDirector?.name == dir.name) {
                 isLoading = false
                 if (personMovies.isEmpty() && personLoadError == null) {
-                    personLoadError = "v2.4.0 · Timed out (>15s). Tap Retry."
+                    personLoadError = "v2.4.1 · Timed out (>15s). Tap Retry."
                 }
             }
         }
@@ -896,7 +897,7 @@ fun GlobalSearchScreen(
         } catch (ce: kotlinx.coroutines.CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            personLoadError = "v2.4.0 crash: ${t.javaClass.simpleName}: ${t.message?.take(60).orEmpty()}"
+            personLoadError = "v2.4.1 crash: ${t.javaClass.simpleName}: ${t.message?.take(60).orEmpty()}"
         } finally {
             watchdog.cancel()
             isLoading = false
@@ -944,13 +945,13 @@ fun GlobalSearchScreen(
             sessionState.visibleMoviesLimitState.value = 25
         }
         loadStatusText = "Loading ${actor.name}'s movies…"
-        personLiveStage = "starting · v2.4.0"
+        personLiveStage = "starting · v2.4.1"
         val watchdog = launch {
             delay(15_000L)
             if (isLoading && selectedActor?.name == actor.name) {
                 isLoading = false
                 if (personMovies.isEmpty() && personLoadError == null) {
-                    personLoadError = "v2.4.0 · Timed out (>15s). Tap Retry."
+                    personLoadError = "v2.4.1 · Timed out (>15s). Tap Retry."
                 }
             }
         }
@@ -981,7 +982,7 @@ fun GlobalSearchScreen(
         } catch (ce: kotlinx.coroutines.CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            personLoadError = "v2.4.0 crash: ${t.javaClass.simpleName}: ${t.message?.take(60).orEmpty()}"
+            personLoadError = "v2.4.1 crash: ${t.javaClass.simpleName}: ${t.message?.take(60).orEmpty()}"
         } finally {
             watchdog.cancel()
             isLoading = false
@@ -1890,7 +1891,7 @@ fun GlobalSearchScreen(
                                 fontSize = 13.sp
                             )
                             Text(
-                                personLiveStage.ifBlank { "Checking Apple Music & Wikipedia" } + " · v2.4.0",
+                                personLiveStage.ifBlank { "Checking Apple Music & Wikipedia" } + " · v2.4.1",
                                 color = AppleTextSecondary.copy(alpha = 0.65f),
                                 fontSize = 11.sp,
                                 textAlign = TextAlign.Center,
@@ -1903,7 +1904,7 @@ fun GlobalSearchScreen(
                                             .clip(RoundedCornerShape(18.dp))
                                             .background(AppleCardElevated)
                                             .clickable {
-                                                val msg = "v2.4.0 · ${elapsedSec}s · ${personLiveStage.ifBlank { "init" }}"
+                                                val msg = "v2.4.1 · ${elapsedSec}s · ${personLiveStage.ifBlank { "init" }}"
                                                 GlobalMusicClient.copyToClipboard(context, "Discover Diagnostic", msg)
                                                 Toast.makeText(context, "Diagnostic copied", Toast.LENGTH_SHORT).show()
                                             }
@@ -1927,7 +1928,7 @@ fun GlobalSearchScreen(
                 } else if (filteredMovies.isEmpty()) {
                     val diagText = personLoadError?.takeIf { it.isNotBlank() }
                         ?: GlobalMusicClient.lastPersonLoadSummary.takeIf { it.isNotBlank() }
-                        ?: "v2.4.0 · No response details"
+                        ?: "v2.4.1 · No response details"
                     Box(Modifier.weight(1f).fillMaxWidth().padding(28.dp), contentAlignment = Alignment.Center) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             Text(
@@ -2803,6 +2804,8 @@ fun GlobalSearchScreen(
         TelegramSendBuilderSheet(
             track = track,
             config = telegramConfig,
+            geminiApiKey = geminiApiKey,
+            selectedGeminiModel = selectedGeminiModel,
             onOpenSettings = { showTelegramSettings = true },
             onRescanDevice = onRescanDevice,
             onDismiss = { telegramSendTrack = null }
@@ -3900,6 +3903,8 @@ private fun GlobalDetailFullOverlay(
 private fun TelegramSendBuilderSheet(
     track: GlobalTrack,
     config: TelegramBotConfig,
+    geminiApiKey: String = "",
+    selectedGeminiModel: String = com.applemusicoffline.app.data.SmartMetadataScanner.MODEL_AUTO,
     onOpenSettings: () -> Unit,
     onRescanDevice: () -> Unit,
     onDismiss: () -> Unit
@@ -3922,6 +3927,7 @@ private fun TelegramSendBuilderSheet(
             }
         }
     }
+    var currentTrack by remember(track.trackId) { mutableStateOf(track) }
     var includeSongName by remember { mutableStateOf(true) }
     var includeYear by remember { mutableStateOf(false) }
     var includeDirector by remember { mutableStateOf(false) }
@@ -3929,12 +3935,15 @@ private fun TelegramSendBuilderSheet(
     var includeAlbum by remember { mutableStateOf(false) }
     var selectedLang by remember { mutableStateOf("None") }
     var statusText by remember { mutableStateOf<String?>(null) }
+    var isVerifyingAi by remember(track.trackId) { mutableStateOf(false) }
+    var aiNote by remember(track.trackId) { mutableStateOf<String?>(null) }
+    var suppressNextAutoFill by remember(track.trackId) { mutableStateOf(false) }
 
     val builtMessage = remember(
-        track, includeSongName, includeYear, includeDirector, includeArtist, includeAlbum, selectedLang
+        currentTrack, includeSongName, includeYear, includeDirector, includeArtist, includeAlbum, selectedLang
     ) {
         GlobalMusicClient.buildTelegramMessage(
-            track = track,
+            track = currentTrack,
             includeSongName = includeSongName,
             includeYear = includeYear,
             includeDirector = includeDirector,
@@ -3945,7 +3954,11 @@ private fun TelegramSendBuilderSheet(
     }
     var editableMessage by remember(track.trackId) { mutableStateOf(builtMessage) }
     LaunchedEffect(builtMessage) {
-        editableMessage = builtMessage
+        if (suppressNextAutoFill) {
+            suppressNextAutoFill = false
+        } else {
+            editableMessage = builtMessage
+        }
     }
     val finalMessage = editableMessage.trim().ifBlank { builtMessage }
 
@@ -4013,10 +4026,73 @@ private fun TelegramSendBuilderSheet(
                 }
             }
 
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color(0xFF2B1A26))
+                        .border(0.7.dp, AppleRed.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
+                        .clickable(enabled = !isVerifyingAi) {
+                            scope.launch {
+                                isVerifyingAi = true
+                                aiNote = "Checking official song details…"
+                                val res = GlobalMusicClient.verifyAndCorrectTrackWithAi(
+                                    track = currentTrack,
+                                    userQuery = finalMessage,
+                                    geminiApiKey = geminiApiKey,
+                                    selectedGeminiModel = selectedGeminiModel
+                                )
+                                suppressNextAutoFill = true
+                                currentTrack = res.correctedTrack
+                                if (res.language != null && res.language in listOf("Tamil", "Telugu", "Malayalam", "Kannada", "Hindi", "English")) {
+                                    selectedLang = res.language
+                                }
+                                editableMessage = res.searchQuery
+                                aiNote = res.summary
+                                isVerifyingAi = false
+                            }
+                        }
+                        .padding(horizontal = 13.dp, vertical = 8.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (isVerifyingAi) {
+                            CircularProgressIndicator(
+                                color = Color(0xFFFF8CA2),
+                                strokeWidth = 1.8.dp,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        } else {
+                            Icon(Icons.Rounded.AutoAwesome, null, tint = Color(0xFFFF8CA2), modifier = Modifier.size(15.dp))
+                        }
+                        Text(
+                            if (isVerifyingAi) "Verifying…" else "AI Fix Details",
+                            color = Color.White,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+                Text(
+                    "Fixes lyric / wrong titles using movie info",
+                    color = AppleTextSecondary.copy(alpha = 0.8f),
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            aiNote?.let { note ->
+                Text(note, color = Color(0xFF9BE7B8), fontSize = 11.5.sp, lineHeight = 16.sp)
+            }
+
             Text("INCLUDE IN MESSAGE", color = AppleTextSecondary, fontSize = 10.5.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.7.sp)
-            TgCheckRow("Song Name (${track.title})", includeSongName) { includeSongName = it }
-            TgCheckRow("Year ${track.year?.let { "($it)" } ?: "(unavailable)"}", includeYear) { includeYear = it }
-            TgCheckRow("Music Director ${track.musicDirectorHint?.let { "($it)" } ?: ""}", includeDirector) { includeDirector = it }
+            TgCheckRow("Song Name (${currentTrack.title})", includeSongName) { includeSongName = it }
+            TgCheckRow("Year ${currentTrack.year?.let { "($it)" } ?: "(unavailable)"}", includeYear) { includeYear = it }
+            TgCheckRow("Music Director ${currentTrack.musicDirectorHint?.let { "($it)" } ?: ""}", includeDirector) { includeDirector = it }
             TgCheckRow("Artist / Singers", includeArtist) { includeArtist = it }
             TgCheckRow("Movie / Album", includeAlbum) { includeAlbum = it }
 

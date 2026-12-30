@@ -41,6 +41,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
@@ -74,6 +75,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -98,6 +100,7 @@ import com.applemusicoffline.app.data.TdlibManager
 import com.applemusicoffline.app.data.TelegramBotCandidate
 import com.applemusicoffline.app.ui.theme.AppleRed
 import com.applemusicoffline.app.ui.theme.AppleTextSecondary
+import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 private val GlassSheetTop = Color(0xFF1C1C1F)
@@ -121,20 +124,27 @@ private val AppleBlue = Color(0xFF0A84FF)
 fun TelegramRealAudioQuerySheet(
     track: GlobalTrack,
     botUsername: String,
+    geminiApiKey: String = "",
+    selectedGeminiModel: String = com.applemusicoffline.app.data.SmartMetadataScanner.MODEL_AUTO,
     onSearch: (String) -> Unit,
     onOpenTelegramChat: (String) -> Unit = {},
     onDismiss: () -> Unit
 ) {
+    val scope = rememberCoroutineScope()
+    var currentTrack by remember(track.trackId) { mutableStateOf(track) }
     var includeSongName by remember(track.trackId) { mutableStateOf(true) }
     var includeYear by remember(track.trackId) { mutableStateOf(false) }
     var includeDirector by remember(track.trackId) { mutableStateOf(false) }
     var includeArtist by remember(track.trackId) { mutableStateOf(false) }
     var includeAlbum by remember(track.trackId) { mutableStateOf(false) }
     var selectedLang by remember(track.trackId) { mutableStateOf("None") }
+    var isVerifyingAi by remember(track.trackId) { mutableStateOf(false) }
+    var aiNote by remember(track.trackId) { mutableStateOf<String?>(null) }
+    var suppressNextAutoFill by remember(track.trackId) { mutableStateOf(false) }
 
-    val builtQuery = remember(track, includeSongName, includeYear, includeDirector, includeArtist, includeAlbum, selectedLang) {
+    val builtQuery = remember(currentTrack, includeSongName, includeYear, includeDirector, includeArtist, includeAlbum, selectedLang) {
         GlobalMusicClient.buildTelegramMessage(
-            track = track,
+            track = currentTrack,
             includeSongName = includeSongName,
             includeYear = includeYear,
             includeDirector = includeDirector,
@@ -145,7 +155,11 @@ fun TelegramRealAudioQuerySheet(
     }
     var editableQuery by remember(track.trackId) { mutableStateOf(builtQuery) }
     LaunchedEffect(builtQuery) {
-        editableQuery = builtQuery
+        if (suppressNextAutoFill) {
+            suppressNextAutoFill = false
+        } else {
+            editableQuery = builtQuery
+        }
     }
     val finalQuery = editableQuery.trim().ifBlank { builtQuery }
 
@@ -179,7 +193,7 @@ fun TelegramRealAudioQuerySheet(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                TrackArtGlassTile(artUrl = track.artworkUrl, sizeDp = 46)
+                TrackArtGlassTile(artUrl = currentTrack.artworkUrl, sizeDp = 46)
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         "Search on Telegram",
@@ -257,6 +271,80 @@ fun TelegramRealAudioQuerySheet(
                 }
             }
 
+            // AI Verify & Replace button: checks movie name, lyric/alternate title, singers, director & year!
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(
+                            Brush.horizontalGradient(
+                                listOf(Color(0xFF3A1D2E), Color(0xFF232238))
+                            )
+                        )
+                        .border(0.7.dp, AppleRed.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
+                        .clickable(enabled = !isVerifyingAi) {
+                            scope.launch {
+                                isVerifyingAi = true
+                                aiNote = "Checking official song details…"
+                                val res = GlobalMusicClient.verifyAndCorrectTrackWithAi(
+                                    track = currentTrack,
+                                    userQuery = finalQuery,
+                                    geminiApiKey = geminiApiKey,
+                                    selectedGeminiModel = selectedGeminiModel
+                                )
+                                suppressNextAutoFill = true
+                                currentTrack = res.correctedTrack
+                                if (res.language != null && res.language in listOf("Tamil", "Telugu", "Malayalam", "Kannada", "English")) {
+                                    selectedLang = res.language
+                                }
+                                editableQuery = res.searchQuery
+                                aiNote = res.summary
+                                isVerifyingAi = false
+                            }
+                        }
+                        .padding(horizontal = 13.dp, vertical = 8.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (isVerifyingAi) {
+                            CircularProgressIndicator(
+                                color = Color(0xFFFF8CA2),
+                                strokeWidth = 1.8.dp,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        } else {
+                            Icon(Icons.Rounded.AutoAwesome, null, tint = Color(0xFFFF8CA2), modifier = Modifier.size(15.dp))
+                        }
+                        Text(
+                            if (isVerifyingAi) "Verifying…" else "AI Fix Details",
+                            color = Color.White,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+                Text(
+                    "Fixes lyric / wrong titles using movie info",
+                    color = AppleTextSecondary.copy(alpha = 0.8f),
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            aiNote?.let { note ->
+                Text(
+                    note,
+                    color = Color(0xFF9BE7B8),
+                    fontSize = 11.5.sp,
+                    lineHeight = 16.sp,
+                    modifier = Modifier.padding(horizontal = 2.dp)
+                )
+            }
+
             // Grouped Apple Music checkbox card
             Column(
                 modifier = Modifier
@@ -265,15 +353,15 @@ fun TelegramRealAudioQuerySheet(
                     .background(GlassGroupSurface)
                     .border(0.6.dp, GlassHairline, RoundedCornerShape(16.dp))
             ) {
-                QueryCheckRow("Song Name", track.title, includeSongName) { includeSongName = it }
+                QueryCheckRow("Song Name", currentTrack.title, includeSongName) { includeSongName = it }
                 HorizontalDivider(modifier = Modifier.padding(start = 48.dp), thickness = 0.5.dp, color = GlassHairline)
-                QueryCheckRow("Year", track.year?.toString() ?: "Unavailable", includeYear) { includeYear = it }
+                QueryCheckRow("Year", currentTrack.year?.toString() ?: "Unavailable", includeYear) { includeYear = it }
                 HorizontalDivider(modifier = Modifier.padding(start = 48.dp), thickness = 0.5.dp, color = GlassHairline)
-                QueryCheckRow("Music Director", track.musicDirectorHint ?: "—", includeDirector) { includeDirector = it }
+                QueryCheckRow("Music Director", currentTrack.musicDirectorHint ?: "—", includeDirector) { includeDirector = it }
                 HorizontalDivider(modifier = Modifier.padding(start = 48.dp), thickness = 0.5.dp, color = GlassHairline)
-                QueryCheckRow("Artist", track.artist, includeArtist) { includeArtist = it }
+                QueryCheckRow("Artist", currentTrack.artist, includeArtist) { includeArtist = it }
                 HorizontalDivider(modifier = Modifier.padding(start = 48.dp), thickness = 0.5.dp, color = GlassHairline)
-                QueryCheckRow("Movie / Album", track.album, includeAlbum) { includeAlbum = it }
+                QueryCheckRow("Movie / Album", currentTrack.album, includeAlbum) { includeAlbum = it }
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
