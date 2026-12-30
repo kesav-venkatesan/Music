@@ -29,7 +29,8 @@ import java.net.URLEncoder
 data class CuratedMusicDirector(
     val name: String,
     val primaryLanguage: String,
-    val portraitPath: String? = null
+    val portraitPath: String? = null,
+    val tmdbPersonId: Int? = null
 )
 
 data class GlobalTrack(
@@ -43,7 +44,9 @@ data class GlobalTrack(
     val durationMs: Long,
     val artworkUrl: String?,
     val previewUrl: String?,
-    val musicDirectorHint: String? = null
+    val musicDirectorHint: String? = null,
+    val trackNumber: Int = 0,
+    val discNumber: Int = 1
 )
 
 data class GlobalAlbum(
@@ -61,8 +64,32 @@ data class PersonMovie(
     val year: Int?,
     val language: String, // "Tamil", "Telugu", "Malayalam", "Kannada", "Hindi", "English", or ""
     val collectionId: Long? = null,
-    val artworkUrl: String? = null
-)
+    val artworkUrl: String? = null,
+    val tmdbMovieId: Int? = null,
+    val originalTitle: String? = null,
+    val originalLanguageCode: String? = null,
+    val availableTranslations: Set<String> = emptySet(),
+    val localizedTitles: Map<String, String> = emptyMap(),
+    val localizedPosters: Map<String, String> = emptyMap(),
+    val composerName: String? = null,
+    val popularity: Double = 0.0,
+    val characterOrJob: String = ""
+) {
+    fun displayTitleForLanguage(selectedLanguage: String): String {
+        val iso = TmdbClient.isoFromLanguage(selectedLanguage) ?: return title
+        return localizedTitles[iso]?.takeIf { it.isNotBlank() } ?: title
+    }
+
+    fun displayPosterForLanguage(selectedLanguage: String): String? {
+        val iso = TmdbClient.isoFromLanguage(selectedLanguage) ?: return artworkUrl
+        return localizedPosters[iso]?.takeIf { it.isNotBlank() } ?: artworkUrl
+    }
+
+    fun isDubbedIn(selectedLanguage: String): Boolean {
+        val iso = TmdbClient.isoFromLanguage(selectedLanguage) ?: return false
+        return iso in availableTranslations && !originalLanguageCode.equals(iso, ignoreCase = true)
+    }
+}
 
 enum class MovieSortOrder(val label: String) {
     NEWEST("Newest → Oldest"),
@@ -77,7 +104,8 @@ data class GlobalPersonCollection(
     val isActor: Boolean,
     val portraitUrl: String? = null,
     val portraitPath: String? = null,
-    val wikipediaTitle: String? = null
+    val wikipediaTitle: String? = null,
+    val tmdbPersonId: Int? = null
 )
 
 data class GlobalSearchResponse(
@@ -284,13 +312,15 @@ object GlobalMusicClient {
         selectedGeminiModel: String = SmartMetadataScanner.MODEL_AUTO,
         countryCode: String = "IN",
         preferredLanguage: String = "All",
-        locationHint: String = ""
+        locationHint: String = "",
+        tmdbApiKey: String = ""
     ): GlobalSearchResponse = withContext(Dispatchers.IO) {
         val q = rawQuery.trim()
         if (q.isBlank()) return@withContext GlobalSearchResponse(emptyList(), emptyList())
 
         val region = countryCode.trim().uppercase().ifBlank { "IN" }
-        val cacheKey = "${q.lowercase()}|$languageFilter|$region|${preferredLanguage.lowercase()}"
+        val tmdbTag = if (tmdbApiKey.isNotBlank()) "1" else "0"
+        val cacheKey = "${q.lowercase()}|$languageFilter|$region|${preferredLanguage.lowercase()}|$tmdbTag"
         synchronized(searchCache) { searchCache[cacheKey] }?.let { return@withContext it }
 
         // NEVER poison Apple Music search by appending language ("thiruda thiruda Tamil" can fail when album is tagged "Soundtrack"/"Indian"!).
@@ -300,7 +330,7 @@ object GlobalMusicClient {
             val saavnTracksJob = async { queryJioSaavnSongs(q, limit = 40) }
             val aJob = async { queryItunesAlbums(q, limit = 30, country = region) }
             val tJob = async { queryItunesSongs(q, limit = 40, country = region) }
-            val pJob = async { detectPeopleMatches(q) }
+            val pJob = async { detectPeopleMatches(q, tmdbApiKey) }
             val sJob = async { if (q.length >= 4) fetchSpellingSuggestion(q) else null }
             val mergedAlbums = mergeAlbumsSmart(aJob.await(), saavnAlbumsJob.await())
             val mergedTracks = mergeTracksSmart(tJob.await(), saavnTracksJob.await())
@@ -330,7 +360,7 @@ object GlobalMusicClient {
                     val stj = async { queryJioSaavnSongs(cleanWikiSug, limit = 30) }
                     val aj = async { queryItunesAlbums(cleanWikiSug, limit = 14, country = region) }
                     val tj = async { queryItunesSongs(cleanWikiSug, limit = 30, country = region) }
-                    val pj = async { detectPeopleMatches(cleanWikiSug) }
+                    val pj = async { detectPeopleMatches(cleanWikiSug, tmdbApiKey) }
                     Triple(
                         mergeAlbumsSmart(aj.await(), saj.await()),
                         mergeTracksSmart(tj.await(), stj.await()),
@@ -360,7 +390,7 @@ object GlobalMusicClient {
                     val stj = async { queryJioSaavnSongs(cleanAi, limit = 30) }
                     val aj = async { queryItunesAlbums(cleanAi, limit = 14, country = region) }
                     val tj = async { queryItunesSongs(cleanAi, limit = 30, country = region) }
-                    val pj = async { detectPeopleMatches(cleanAi) }
+                    val pj = async { detectPeopleMatches(cleanAi, tmdbApiKey) }
                     Triple(
                         mergeAlbumsSmart(aj.await(), saj.await()),
                         mergeTracksSmart(tj.await(), stj.await()),
@@ -413,7 +443,10 @@ object GlobalMusicClient {
      * Universal Wikipedia lookup for ANY actor, actress, artist, singer, band, or music director worldwide.
      * Fetches portraits in parallel for snappy response speed!
      */
-    private suspend fun detectPeopleMatches(rawQuery: String): List<GlobalPersonCollection> = withContext(Dispatchers.IO) {
+    private suspend fun detectPeopleMatches(
+        rawQuery: String,
+        tmdbApiKey: String = ""
+    ): List<GlobalPersonCollection> = withContext(Dispatchers.IO) {
         val cleaned = rawQuery.trim()
             .replace(Regex("""\b(?:songs?|playlist|hits?|tracks?|collection|all|movies?|bgm|album|best\s+of|mp3|audio)\b""", RegexOption.IGNORE_CASE), "")
             .replace(Regex("""\s+"""), " ")
@@ -446,9 +479,15 @@ object GlobalMusicClient {
                 }
             }
         }
-        // 3. Run Apple Music, JioSaavn, Deezer, and Wikipedia artist/actor lookups IN PARALLEL!
+        // 3. Run TMDB, Apple Music, JioSaavn, Deezer, and Wikipedia artist/actor lookups IN PARALLEL!
         data class DraftPersonWithArt(val person: GlobalPersonCollection, val fallbackArt: String? = null)
         val externalMatches = coroutineScope {
+            val tmdbJob = async(Dispatchers.IO) {
+                if (tmdbApiKey.isBlank()) return@async emptyList()
+                TmdbClient.searchPeopleSync(cleaned, tmdbApiKey, limit = 5).map { tp ->
+                    DraftPersonWithArt(tp, fallbackArt = tp.portraitUrl)
+                }
+            }
             val appleJob = async(Dispatchers.IO) {
                 runCatching {
                     val out = mutableListOf<DraftPersonWithArt>()
@@ -612,7 +651,7 @@ object GlobalMusicClient {
                     out
                 }.getOrDefault(emptyList())
             }
-            wikiJob.await() + appleJob.await() + saavnJob.await() + deezerJob.await()
+            wikiJob.await() + tmdbJob.await() + appleJob.await() + saavnJob.await() + deezerJob.await()
         }
 
         val fallbackArtMap = mutableMapOf<String, String>()
@@ -624,8 +663,15 @@ object GlobalMusicClient {
             val existingIdx = draftMatches.indexOfFirst { it.name.equals(entry.person.name, true) }
             if (existingIdx == -1) {
                 draftMatches.add(entry.person)
-            } else if (!draftMatches[existingIdx].isActor && entry.person.isActor) {
-                draftMatches[existingIdx] = entry.person
+            } else {
+                val cur = draftMatches[existingIdx]
+                val bestTmdbId = cur.tmdbPersonId ?: entry.person.tmdbPersonId
+                val bestPortraitUrl = cur.portraitUrl ?: entry.person.portraitUrl
+                val preferIncoming = (!cur.isActor && entry.person.isActor) || (cur.tmdbPersonId == null && entry.person.tmdbPersonId != null)
+                draftMatches[existingIdx] = (if (preferIncoming) entry.person else cur).copy(
+                    tmdbPersonId = bestTmdbId,
+                    portraitUrl = bestPortraitUrl
+                )
             }
         }
 
@@ -902,13 +948,39 @@ object GlobalMusicClient {
                     val o = arr.optJSONObject(i) ?: continue
                     val title = o.optString("title").trim()
                     if (title.isBlank()) continue
+                    val transSet = buildSet {
+                        o.optJSONArray("trans")?.let { ta ->
+                            for (j in 0 until ta.length()) {
+                                ta.optString(j).trim().takeIf { it.isNotBlank() }?.let { add(it) }
+                            }
+                        }
+                    }
+                    val locTitles = buildMap {
+                        o.optJSONObject("locTitles")?.let { lt ->
+                            lt.keys().forEach { lk -> lt.optString(lk).takeIf { it.isNotBlank() }?.let { put(lk, it) } }
+                        }
+                    }
+                    val locPosters = buildMap {
+                        o.optJSONObject("locPosters")?.let { lp ->
+                            lp.keys().forEach { lk -> lp.optString(lk).takeIf { it.isNotBlank() }?.let { put(lk, it) } }
+                        }
+                    }
                     add(
                         PersonMovie(
                             title = title,
                             year = o.optInt("year", 0).takeIf { it > 0 },
                             language = o.optString("language"),
                             collectionId = o.optLong("collectionId", 0L).takeIf { it != 0L },
-                            artworkUrl = o.optString("artworkUrl").takeIf { it.isNotBlank() }
+                            artworkUrl = o.optString("artworkUrl").takeIf { it.isNotBlank() },
+                            tmdbMovieId = o.optInt("tmdbMovieId", 0).takeIf { it > 0 },
+                            originalTitle = o.optString("originalTitle").takeIf { it.isNotBlank() },
+                            originalLanguageCode = o.optString("originalLanguageCode").takeIf { it.isNotBlank() },
+                            availableTranslations = transSet,
+                            localizedTitles = locTitles,
+                            localizedPosters = locPosters,
+                            composerName = o.optString("composerName").takeIf { it.isNotBlank() },
+                            popularity = o.optDouble("popularity", 0.0),
+                            characterOrJob = o.optString("characterOrJob")
                         )
                     )
                 }
@@ -927,6 +999,21 @@ object GlobalMusicClient {
                     if (m.language.isNotBlank()) put("language", m.language)
                     if (m.collectionId != null && m.collectionId != 0L) put("collectionId", m.collectionId)
                     if (!m.artworkUrl.isNullOrBlank()) put("artworkUrl", m.artworkUrl)
+                    m.tmdbMovieId?.let { put("tmdbMovieId", it) }
+                    m.originalTitle?.let { put("originalTitle", it) }
+                    m.originalLanguageCode?.let { put("originalLanguageCode", it) }
+                    if (m.availableTranslations.isNotEmpty()) {
+                        put("trans", org.json.JSONArray().apply { m.availableTranslations.forEach { put(it) } })
+                    }
+                    if (m.localizedTitles.isNotEmpty()) {
+                        put("locTitles", JSONObject().apply { m.localizedTitles.forEach { (k, v) -> put(k, v) } })
+                    }
+                    if (m.localizedPosters.isNotEmpty()) {
+                        put("locPosters", JSONObject().apply { m.localizedPosters.forEach { (k, v) -> put(k, v) } })
+                    }
+                    m.composerName?.let { put("composerName", it) }
+                    if (m.popularity > 0.0) put("popularity", m.popularity)
+                    if (m.characterOrJob.isNotBlank()) put("characterOrJob", m.characterOrJob)
                 })
             }
             personCacheFile(context, cacheKey).writeText(arr.toString(), Charsets.UTF_8)
@@ -1025,6 +1112,12 @@ object GlobalMusicClient {
      * `personNetExecutor`. Even if all 64 threads of `Dispatchers.IO` are completely deadlocked,
      * this ALWAYS finishes within <= 10.5s (and delivers JioSaavn/Apple hits in ~0.2-0.5s!).
      */
+    fun clearTmdbAndPersonCaches() {
+        TmdbClient.clearCaches()
+        personMoviesCache.clear()
+        synchronized(searchCache) { searchCache.clear() }
+    }
+
     suspend fun fetchPersonMoviesInstant(
         personName: String,
         isActor: Boolean,
@@ -1033,18 +1126,21 @@ object GlobalMusicClient {
         selectedGeminiModel: String = SmartMetadataScanner.MODEL_AUTO,
         context: Context? = null,
         forceRefresh: Boolean = false,
+        tmdbPersonId: Int? = null,
+        tmdbApiKey: String = "",
         onPartial: (List<PersonMovie>) -> Unit = {},
         onStage: (String) -> Unit = {}
     ): List<PersonMovie> {
         val totalStart = System.currentTimeMillis()
         lastPersonLoadError = null
-        val cacheKey = "${if (isActor) "a" else "d"}|${personName.lowercase().trim()}"
+        val tmdbTag = if (tmdbApiKey.isNotBlank()) "_t" else ""
+        val cacheKey = "${if (isActor) "a" else "d"}$tmdbTag|${personName.lowercase().trim()}"
         onStage("cache check")
 
         // 1. RAM cache (instant <1ms)
         if (!forceRefresh) {
             personMoviesCache[cacheKey]?.takeIf { it.isNotEmpty() }?.let {
-                lastPersonLoadSummary = "v2.2.8 · RAM cache (${it.size})"
+                lastPersonLoadSummary = "v2.3.0 · RAM cache (${it.size})"
                 return it
             }
             // 2. Disk cache on dedicated daemon thread (max 1.5s, never touches Dispatchers.IO!)
@@ -1062,7 +1158,7 @@ object GlobalMusicClient {
                     val disk = runCatching { diskFuture.get() }.getOrNull()
                     if (!disk.isNullOrEmpty()) {
                         personMoviesCache[cacheKey] = disk
-                        lastPersonLoadSummary = "v2.2.8 · Disk cache (${disk.size})"
+                        lastPersonLoadSummary = "v2.3.0 · Disk cache (${disk.size})"
                         return disk
                     }
                 } else {
@@ -1113,16 +1209,17 @@ object GlobalMusicClient {
             .filterKeys { it.length >= 2 }
             .values
             .flatMap { grp ->
-                grp.distinctBy { it.year ?: 0 }
+                grp.distinctBy { it.tmdbMovieId ?: (it.year ?: 0) }
                     .sortedByDescending { it.year ?: 0 }
             }
 
         val mergeLock = Any()
         val wikiCollected = linkedMapOf<String, PersonMovie>()
+        val tmdbCollected = linkedMapOf<String, PersonMovie>()
         val fallbackCollected = linkedMapOf<String, PersonMovie>()
 
         // Massify 0ms instant curated filmography! Tapping Vijay, Ajith, Trisha, Nayanthara, etc.
-        // renders their movie list IMMEDIATELY in 0ms while live APIs enrich it in the background.
+        // renders their movie list IMMEDIATELY in 0ms while TMDB + live APIs enrich it in the background.
         val instantCurated = if (isActor) MassifyCatalogIndex.findCuratedMoviesForPerson(personName) else emptyList()
         if (instantCurated.isNotEmpty()) {
             instantCurated.forEach { m ->
@@ -1133,58 +1230,96 @@ object GlobalMusicClient {
             onStage("Curated (${instantCurated.size}) · enriching live…")
         }
 
+        fun mergeMovieInto(prev: PersonMovie?, m: PersonMovie): PersonMovie {
+            if (prev == null) return m
+            return prev.copy(
+                year = prev.year ?: m.year,
+                language = prev.language.ifBlank { m.language },
+                collectionId = prev.collectionId ?: m.collectionId,
+                artworkUrl = prev.artworkUrl ?: m.artworkUrl,
+                tmdbMovieId = prev.tmdbMovieId ?: m.tmdbMovieId,
+                originalTitle = prev.originalTitle ?: m.originalTitle,
+                originalLanguageCode = prev.originalLanguageCode ?: m.originalLanguageCode,
+                availableTranslations = prev.availableTranslations + m.availableTranslations,
+                localizedTitles = prev.localizedTitles + m.localizedTitles,
+                localizedPosters = prev.localizedPosters + m.localizedPosters,
+                composerName = prev.composerName ?: m.composerName,
+                popularity = maxOf(prev.popularity, m.popularity),
+                characterOrJob = prev.characterOrJob.ifBlank { m.characterOrJob }
+            )
+        }
+
         fun mergeList(target: LinkedHashMap<String, PersonMovie>, incoming: List<PersonMovie>) {
             synchronized(mergeLock) {
                 for (m in incoming) {
                     val k = "${NON_ALNUM_REGEX.replace(m.title.lowercase(), "")}|${m.year ?: 0}"
                     if (k.length < 3) continue
-                    val prev = target[k]
-                    if (prev == null) {
-                        target[k] = m
-                    } else {
-                        target[k] = prev.copy(
-                            year = prev.year ?: m.year,
-                            language = prev.language.ifBlank { m.language },
-                            collectionId = prev.collectionId ?: m.collectionId,
-                            artworkUrl = prev.artworkUrl ?: m.artworkUrl
-                        )
-                    }
+                    target[k] = mergeMovieInto(target[k], m)
                 }
             }
         }
 
         fun buildCombinedSnapshot(): List<PersonMovie> = synchronized(mergeLock) {
-            if (wikiCollected.isNotEmpty()) {
-                val byTitle = linkedMapOf<String, PersonMovie>()
-                for (m in wikiCollected.values) {
-                    val tk = NON_ALNUM_REGEX.replace(m.title.lowercase(), "")
-                    if (tk.length >= 2) byTitle[tk] = m
-                }
-                for (fm in fallbackCollected.values) {
-                    val tk = NON_ALNUM_REGEX.replace(fm.title.lowercase(), "")
-                    if (tk.length < 2) continue
-                    val prev = byTitle[tk]
-                    if (prev != null) {
-                        byTitle[tk] = prev.copy(
-                            year = prev.year ?: fm.year,
-                            language = prev.language.ifBlank { fm.language },
-                            collectionId = prev.collectionId ?: fm.collectionId,
-                            artworkUrl = prev.artworkUrl ?: fm.artworkUrl
-                        )
-                    } else if (!isActor) {
-                        byTitle[tk] = fm
-                    }
-                }
-                dedupClean(byTitle.values.toList())
-            } else {
-                dedupClean(fallbackCollected.values.toList())
+            val byTitle = linkedMapOf<String, PersonMovie>()
+            // 1. TMDB credits first when present (carries tmdbMovieId, originalLanguageCode, posters, popularity)
+            for (tm in tmdbCollected.values) {
+                val tk = NON_ALNUM_REGEX.replace(tm.title.lowercase(), "")
+                if (tk.length >= 2) byTitle[tk] = mergeMovieInto(byTitle[tk], tm)
             }
+            // 2. Wikipedia / curated filmography merges into existing OR appends any missing titles
+            for (wm in wikiCollected.values) {
+                val tk = NON_ALNUM_REGEX.replace(wm.title.lowercase(), "")
+                if (tk.length >= 2) {
+                    val prev = byTitle[tk]
+                    byTitle[tk] = if (prev != null) mergeMovieInto(prev, wm) else wm
+                }
+            }
+            // 3. JioSaavn / Apple Music enrich collectionId & artwork (and add non-film albums for Directors!)
+            val hasPrimary = byTitle.isNotEmpty()
+            for (fm in fallbackCollected.values) {
+                val tk = NON_ALNUM_REGEX.replace(fm.title.lowercase(), "")
+                if (tk.length < 2) continue
+                val prev = byTitle[tk]
+                if (prev != null) {
+                    byTitle[tk] = mergeMovieInto(prev, fm)
+                } else if (!isActor || !hasPrimary) {
+                    byTitle[tk] = fm
+                }
+            }
+            dedupClean(byTitle.values.toList())
         }
 
         // Submit ALL tasks directly to dedicated daemon pool `personNetExecutor` (ZERO Dispatchers.IO!)
+        val tmdbErrs = java.util.Collections.synchronizedList(mutableListOf<String>())
         val saavnErrs = java.util.Collections.synchronizedList(mutableListOf<String>())
         val appleErrs = java.util.Collections.synchronizedList(mutableListOf<String>())
         val wikiErrs = java.util.Collections.synchronizedList(mutableListOf<String>())
+
+        val tmdbFuture = if (tmdbApiKey.isNotBlank()) {
+            runCatching {
+                personNetExecutor.submit<List<PersonMovie>> {
+                    try {
+                        val pid = tmdbPersonId ?: TmdbClient.resolvePersonIdSync(personName, isActor, tmdbApiKey, tmdbErrs)
+                        if (pid == null) {
+                            tmdbErrs.add("No TMDB person")
+                            emptyList()
+                        } else {
+                            TmdbClient.fetchPersonMovieCreditsSync(
+                                personId = pid,
+                                isActor = isActor,
+                                apiKeyOrToken = tmdbApiKey,
+                                context = context,
+                                forceRefresh = forceRefresh,
+                                errorsOut = tmdbErrs
+                            )
+                        }
+                    } catch (t: Throwable) {
+                        tmdbErrs.add("TMDB ${t.javaClass.simpleName}: ${t.message?.take(40).orEmpty()}")
+                        emptyList()
+                    }
+                }
+            }.getOrNull()
+        } else null
 
         val saavnFuture = runCatching {
             personNetExecutor.submit<List<PersonMovie>> {
@@ -1242,9 +1377,11 @@ object GlobalMusicClient {
             }.getOrNull()
         }.toMutableList()
 
+        var tmdbDone = tmdbFuture == null
         var saavnDone = saavnFuture == null
         var appleDone = appleFuture == null
         var wikiSearchStarted = false
+        var tmdbStatus = if (tmdbFuture != null) "…" else "off"
         var saavnStatus = "…"
         var appleStatus = "…"
         var wikiStatus = "…"
@@ -1253,10 +1390,22 @@ object GlobalMusicClient {
 
         val hardDeadline = totalStart + 10_500L
         val wikiFastDeadline = totalStart + 8_500L
-        onStage("S=… A=… W=…")
+        onStage("T=$tmdbStatus · S=… · A=… · W=…")
 
         while (System.currentTimeMillis() < hardDeadline) {
             var changed = false
+
+            if (!tmdbDone && tmdbFuture != null && tmdbFuture.isDone) {
+                tmdbDone = true
+                val list = runCatching { tmdbFuture.get() }.getOrDefault(emptyList())
+                val dt = System.currentTimeMillis() - totalStart
+                tmdbStatus = if (list.isNotEmpty()) "${list.size}(${dt}ms)" else (tmdbErrs.firstOrNull() ?: "0(${dt}ms)")
+                errors.addAll(tmdbErrs)
+                if (list.isNotEmpty()) {
+                    mergeList(tmdbCollected, list)
+                    changed = true
+                }
+            }
 
             if (!saavnDone && saavnFuture != null && saavnFuture.isDone) {
                 saavnDone = true
@@ -1306,8 +1455,9 @@ object GlobalMusicClient {
                 }
             }
 
-            // If primary Wiki pages finished with < 4 items and we still have >= 2.5s left, fire ONE search fallback
-            if (wikiFutures.isEmpty() && !wikiSearchStarted && wikiCount < 4 && (hardDeadline - System.currentTimeMillis()) >= 2_500L) {
+            // If primary Wiki pages finished with < 4 items and TMDB didn't already supply a full filmography, fire search fallback
+            val tmdbCountNow = synchronized(mergeLock) { tmdbCollected.size }
+            if (wikiFutures.isEmpty() && !wikiSearchStarted && wikiCount < 4 && tmdbCountNow < 4 && (hardDeadline - System.currentTimeMillis()) >= 2_500L) {
                 wikiSearchStarted = true
                 val searchFut = runCatching {
                     personNetExecutor.submit<List<PersonMovie>> {
@@ -1345,13 +1495,17 @@ object GlobalMusicClient {
                     onPartial(snap)
                 }
             }
-            onStage("S=$saavnStatus · A=$appleStatus · W=$wikiStatus")
+            onStage("T=$tmdbStatus · S=$saavnStatus · A=$appleStatus · W=$wikiStatus")
 
-            if (saavnDone && appleDone && wikiFutures.isEmpty()) break
+            if (tmdbDone && saavnDone && appleDone && wikiFutures.isEmpty()) break
             kotlinx.coroutines.delay(50L)
         }
 
         // Hard-cap cleanup: NEVER wait past 10.5s!
+        if (!tmdbDone) {
+            tmdbFuture?.cancel(true)
+            tmdbStatus = "timeout"
+        }
         if (!saavnDone) {
             saavnFuture?.cancel(true)
             saavnStatus = "timeout"
@@ -1367,7 +1521,7 @@ object GlobalMusicClient {
         }
         errors.addAll(wikiErrs)
 
-        lastPersonLoadSummary = "v2.2.8 · S=$saavnStatus · A=$appleStatus · W=$wikiStatus"
+        lastPersonLoadSummary = "v2.3.0 · T=$tmdbStatus · S=$saavnStatus · A=$appleStatus · W=$wikiStatus"
         var cleaned = buildCombinedSnapshot()
 
         // Optional silent Gemini fallback ONLY if all web sources returned < 4 items
@@ -1404,6 +1558,117 @@ object GlobalMusicClient {
             lastPersonLoadError = lastPersonLoadSummary
         }
         return cleaned
+    }
+
+    /**
+     * Step 3B: Lazy-localizes ONLY the currently visible `LazyColumn` movie card via TMDB
+     * (`/3/movie/{id}?language=ta-IN&append_to_response=credits,translations`).
+     * Uses `personNetExecutor` (Dispatchers.IO-free) and respects cached responses.
+     */
+    suspend fun localizeVisibleMovieCard(
+        movie: PersonMovie,
+        selectedLanguage: String,
+        tmdbApiKey: String
+    ): PersonMovie {
+        val mid = movie.tmdbMovieId ?: return movie
+        if (tmdbApiKey.isBlank()) return movie
+        val targetLang = if (selectedLanguage == "All" || selectedLanguage.isBlank()) {
+            movie.language.ifBlank { "English" }
+        } else selectedLanguage
+        val iso = TmdbClient.isoFromLanguage(targetLang) ?: "en"
+        if (movie.localizedTitles.containsKey(iso) && movie.composerName != null && movie.availableTranslations.isNotEmpty()) {
+            return movie
+        }
+        val fut = runCatching {
+            personNetExecutor.submit<TmdbMovieLocalization?> {
+                TmdbClient.localizeMovieSync(mid, targetLang, tmdbApiKey)
+            }
+        }.getOrNull() ?: return movie
+
+        val deadline = System.currentTimeMillis() + 5_000L
+        while (!fut.isDone && System.currentTimeMillis() < deadline) {
+            kotlinx.coroutines.delay(35L)
+        }
+        val loc = if (fut.isDone) runCatching { fut.get() }.getOrNull() else {
+            fut.cancel(true); null
+        }
+        if (loc == null) return movie
+        return movie.copy(
+            availableTranslations = movie.availableTranslations + loc.availableTranslations,
+            localizedTitles = if (!loc.localizedTitle.isNullOrBlank()) movie.localizedTitles + (loc.langIso to loc.localizedTitle) else movie.localizedTitles,
+            localizedPosters = if (!loc.localizedPosterUrl.isNullOrBlank()) movie.localizedPosters + (loc.langIso to loc.localizedPosterUrl) else movie.localizedPosters,
+            composerName = movie.composerName ?: loc.composerName
+        )
+    }
+
+    /**
+     * Checks TMDB official `translations` for cached movies in batches of 4 so switching
+     * e.g. All -> Tamil reveals dubbed Tamil versions of Telugu/Hindi/Malayalam films!
+     */
+    suspend fun discoverDubbedMoviesForLanguage(
+        personName: String,
+        isActor: Boolean,
+        movies: List<PersonMovie>,
+        selectedLanguage: String,
+        tmdbApiKey: String,
+        context: Context? = null,
+        maxToInspect: Int = 24,
+        onProgress: (List<PersonMovie>) -> Unit = {}
+    ): List<PersonMovie> {
+        val targetIso = TmdbClient.isoFromLanguage(selectedLanguage) ?: return movies
+        if (tmdbApiKey.isBlank() || selectedLanguage == "All") return movies
+
+        // Prioritize recent / popular movies that have a TMDB ID and haven't checked translations yet
+        val toInspect = movies
+            .filter {
+                it.tmdbMovieId != null &&
+                    !it.originalLanguageCode.equals(targetIso, ignoreCase = true) &&
+                    targetIso !in it.availableTranslations &&
+                    it.availableTranslations.isEmpty()
+            }
+            .sortedWith(compareByDescending<PersonMovie> { it.popularity }.thenByDescending { it.year ?: 0 })
+            .take(maxToInspect)
+        if (toInspect.isEmpty()) return movies
+
+        var currentList = movies
+        val batches = toInspect.chunked(4)
+        for (batch in batches) {
+            val futs = batch.mapNotNull { m ->
+                val mid = m.tmdbMovieId ?: return@mapNotNull null
+                runCatching {
+                    personNetExecutor.submit<Pair<Int, Set<String>>> {
+                        mid to TmdbClient.fetchMovieTranslationCodesSync(mid, tmdbApiKey)
+                    }
+                }.getOrNull()
+            }
+            val deadline = System.currentTimeMillis() + 5_500L
+            while (System.currentTimeMillis() < deadline && futs.any { !it.isDone }) {
+                kotlinx.coroutines.delay(45L)
+            }
+            val discoveredMap = mutableMapOf<Int, Set<String>>()
+            futs.forEach { f ->
+                if (f.isDone) {
+                    runCatching { f.get() }.getOrNull()?.let { (id, codes) ->
+                        if (codes.isNotEmpty()) discoveredMap[id] = codes
+                    }
+                } else {
+                    f.cancel(true)
+                }
+            }
+            if (discoveredMap.isNotEmpty()) {
+                currentList = currentList.map { m ->
+                    val codes = m.tmdbMovieId?.let { discoveredMap[it] }
+                    if (codes != null) m.copy(availableTranslations = m.availableTranslations + codes) else m
+                }
+                onProgress(currentList)
+            }
+        }
+        val cacheKey = "${if (isActor) "a" else "d"}_t|${personName.lowercase().trim()}"
+        personMoviesCache[cacheKey] = currentList
+        if (currentList.size >= 4) {
+            personNetExecutor.execute { savePersonMoviesDiskCache(context, cacheKey, currentList) }
+        }
+        return currentList
     }
 
     private fun silentAiResolveQuery(
@@ -1514,16 +1779,26 @@ Query: $query"""
         miniFilter: String = ""
     ): List<PersonMovie> {
         val mf = miniFilter.trim().lowercase()
+        val targetIso = TmdbClient.isoFromLanguage(language)
         val filtered = movies.filter { m ->
-            val langOk = language == "All" || m.language.equals(language, ignoreCase = true)
-            val textOk = mf.isBlank() || m.title.lowercase().contains(mf) || (m.year?.toString()?.contains(mf) == true)
+            val langOk = language == "All" ||
+                m.language.equals(language, ignoreCase = true) ||
+                (targetIso != null && m.originalLanguageCode.equals(targetIso, ignoreCase = true)) ||
+                (targetIso != null && targetIso in m.availableTranslations)
+            val locTitle = m.displayTitleForLanguage(language).lowercase()
+            val textOk = mf.isBlank() ||
+                m.title.lowercase().contains(mf) ||
+                locTitle.contains(mf) ||
+                (m.originalTitle?.lowercase()?.contains(mf) == true) ||
+                (m.composerName?.lowercase()?.contains(mf) == true) ||
+                (m.year?.toString()?.contains(mf) == true)
             langOk && textOk
         }
         return when (sortOrder) {
-            MovieSortOrder.NEWEST -> filtered.sortedWith(compareByDescending<PersonMovie> { it.year ?: 0 }.thenBy { it.title.lowercase() })
-            MovieSortOrder.OLDEST -> filtered.sortedWith(compareBy<PersonMovie> { it.year ?: 9999 }.thenBy { it.title.lowercase() })
-            MovieSortOrder.A_TO_Z -> filtered.sortedBy { it.title.lowercase() }
-            MovieSortOrder.Z_TO_A -> filtered.sortedByDescending { it.title.lowercase() }
+            MovieSortOrder.NEWEST -> filtered.sortedWith(compareByDescending<PersonMovie> { it.year ?: 0 }.thenBy { it.displayTitleForLanguage(language).lowercase() })
+            MovieSortOrder.OLDEST -> filtered.sortedWith(compareBy<PersonMovie> { it.year ?: 9999 }.thenBy { it.displayTitleForLanguage(language).lowercase() })
+            MovieSortOrder.A_TO_Z -> filtered.sortedBy { it.displayTitleForLanguage(language).lowercase() }
+            MovieSortOrder.Z_TO_A -> filtered.sortedByDescending { it.displayTitleForLanguage(language).lowercase() }
         }
     }
 
@@ -1557,37 +1832,118 @@ Query: $query"""
      *  3. Wikipedia soundtrack tracklist parser -> fetches each song from Apple Music / JioSaavn!
      */
     /**
-     * Fetches a SINGLE movie's full soundtrack & cover art — `Dispatchers.IO`-FREE!
-     * Fires iTunes AND JioSaavn in parallel on `personNetExecutor` with a hard 8.5s ceiling.
+     * Step 4: Two-API Movie Soundtrack Resolver (`Dispatchers.IO`-FREE!):
+     *  1. If `tmdbMovieId` is present & `composerName` is missing, fetches TMDB `/3/movie/{id}` with
+     *     `append_to_response=credits,translations` to extract `"Original Music Composer"` + localized title.
+     *  2. Searches iTunes (`entity=album&country=IN&limit=5`) with language-specific query:
+     *     `"{Localized_Movie_Title} {Composer_Name} {Language_Name}"`, falling back cleanly to
+     *     `"{original_title} {Composer_Name} {Language_Name}"` and clean title when dubbed platforms keep original titles.
+     *  3. Picks best matching album (ignoring karaoke/covers & penalizing wrong-language albums),
+     *     then calls `lookup?id={collectionId}&entity=song&country=IN` (`wrapperType == "track"` in order).
+     *  4. Runs parallel JioSaavn + Wikipedia safety fallback; songless films cleanly return `emptyList()`.
      */
-    suspend fun fetchMovieSoundtrack(movie: PersonMovie, personHint: String? = null): Pair<GlobalAlbum?, List<GlobalTrack>> {
-        val normMovie = normalizeAlbumTitleForStrictMatch(movie.title)
-        val itunesPrimaryQ = if (!personHint.isNullOrBlank()) "${movie.title} $personHint" else "${movie.title} soundtrack"
-        val saavnPrimaryQ = if (movie.year != null) "${movie.title} ${movie.year}" else movie.title
+    suspend fun fetchMovieSoundtrack(
+        movie: PersonMovie,
+        personHint: String? = null,
+        preferredLanguage: String = "",
+        tmdbApiKey: String = "",
+        isActorPersonHint: Boolean = false
+    ): Pair<GlobalAlbum?, List<GlobalTrack>> {
+        val activeLang = preferredLanguage.takeIf { it.isNotBlank() && !it.equals("All", true) } ?: movie.language
+        val localizedMovie = if (tmdbApiKey.isNotBlank() && movie.tmdbMovieId != null && movie.composerName.isNullOrBlank()) {
+            localizeVisibleMovieCard(movie, activeLang.ifBlank { "English" }, tmdbApiKey)
+        } else movie
+
+        val locTitle = localizedMovie.displayTitleForLanguage(activeLang)
+        val origTitle = localizedMovie.originalTitle?.takeIf { it.isNotBlank() }
+        val composer = localizedMovie.composerName?.takeIf { it.isNotBlank() }
+            ?: personHint?.takeIf { it.isNotBlank() && !isActorPersonHint }
+        val langWord = activeLang.takeIf { it.isNotBlank() && !it.equals("All", true) }
+
+        val normCandidates = listOfNotNull(
+            normalizeAlbumTitleForStrictMatch(localizedMovie.title),
+            normalizeAlbumTitleForStrictMatch(locTitle),
+            origTitle?.let { normalizeAlbumTitleForStrictMatch(it) }
+        ).filter { it.length >= 2 }.distinct()
+        val normMovie = normalizeAlbumTitleForStrictMatch(localizedMovie.title)
+
+        // Step 4.2 & 4.3 exact iTunes query waterfall (Localized Title + Composer + Language -> Original Title fallback)
+        val primaryLocalizedTerm = listOfNotNull(locTitle, composer, langWord).joinToString(" ").trim()
+        val origTitleTerm = origTitle?.let { listOfNotNull(it, composer, langWord).joinToString(" ").trim() }
+        val romanizedTerm = listOfNotNull(localizedMovie.title, composer, langWord).joinToString(" ").trim()
+        val titleComposerTerm = if (!composer.isNullOrBlank()) "${localizedMovie.title} $composer" else null
+        val titleLangTerm = if (!langWord.isNullOrBlank()) "${localizedMovie.title} $langWord" else null
+
+        val itunesTerms = listOfNotNull(
+            primaryLocalizedTerm.takeIf { it.isNotBlank() },
+            origTitleTerm?.takeIf { it.isNotBlank() },
+            romanizedTerm.takeIf { it.isNotBlank() },
+            titleComposerTerm,
+            titleLangTerm,
+            "${localizedMovie.title} soundtrack",
+            localizedMovie.title
+        ).distinct()
+
+        val otherLangs = if (!langWord.isNullOrBlank()) {
+            LANGUAGES.filter { it != "All" && !it.equals(langWord, ignoreCase = true) }
+        } else emptyList()
+
+        val saavnPrimaryQ = if (localizedMovie.year != null) "${localizedMovie.title} ${localizedMovie.year}" else localizedMovie.title
 
         val itFut = runCatching {
             personNetExecutor.submit<Pair<GlobalAlbum?, List<GlobalTrack>>> {
                 try {
-                    val hits = (queryItunesAlbums(itunesPrimaryQ, limit = 10, country = "IN") +
-                        queryItunesAlbums(movie.title, limit = 10, country = "IN"))
-                        .distinctBy { it.collectionId }
-                    val strictMatches = hits.filter { a ->
+                    val collectedHits = linkedMapOf<Long, GlobalAlbum>()
+                    // Query primary Step 4 localized term first (limit=5); fall back to original_title / clean terms when empty
+                    for (term in itunesTerms.take(4)) {
+                        val batch = queryItunesAlbums(term, limit = 5, country = "IN")
+                        batch.forEach { a -> collectedHits.putIfAbsent(a.collectionId, a) }
+                        val hasMatchingNonSingle = collectedHits.values.any { a ->
+                            !MassifyCatalogIndex.isLikelyCoverOrKaraoke(a.name, "", a.artist) &&
+                                normCandidates.any { nc ->
+                                    val na = normalizeAlbumTitleForStrictMatch(a.name)
+                                    na == nc || (nc.length >= 4 && na.startsWith(nc))
+                                } &&
+                                !a.name.contains("single", true)
+                        }
+                        if (hasMatchingNonSingle && (langWord == null || collectedHits.values.any { it.name.contains(langWord, true) || it.genre.contains(langWord, true) })) {
+                            break
+                        }
+                    }
+                    if (collectedHits.isEmpty() && itunesTerms.size > 4) {
+                        itunesTerms.drop(4).forEach { term ->
+                            queryItunesAlbums(term, limit = 6, country = "IN").forEach { a ->
+                                collectedHits.putIfAbsent(a.collectionId, a)
+                            }
+                        }
+                    }
+
+                    val strictMatches = collectedHits.values.filter { a ->
                         if (MassifyCatalogIndex.isLikelyCoverOrKaraoke(a.name, "", a.artist)) return@filter false
                         val na = normalizeAlbumTitleForStrictMatch(a.name)
-                        val titleOk = na == normMovie || (normMovie.length >= 4 && na.startsWith(normMovie))
-                        val yearOk = movie.year == null || a.year == null || kotlin.math.abs(a.year - movie.year) <= 2
+                        val titleOk = normCandidates.any { nc -> na == nc || (nc.length >= 4 && na.startsWith(nc)) }
+                        val yearOk = localizedMovie.year == null || a.year == null || kotlin.math.abs(a.year - localizedMovie.year) <= 2
                         titleOk && yearOk
                     }.sortedByDescending { a ->
                         var sc = 0
-                        if (normalizeAlbumTitleForStrictMatch(a.name) == normMovie) sc += 5
+                        val na = normalizeAlbumTitleForStrictMatch(a.name)
+                        if (normCandidates.any { it == na }) sc += 6
                         if (!a.name.contains("single", true) && a.trackCount >= 3) sc += 10
-                        if (albumArtistMatchesDirector(a.artist, personHint)) sc += 6
-                        if (movie.language.isNotBlank() && (a.genre.contains(movie.language, true) || a.name.contains(movie.language, true))) sc += 3
+                        if (albumArtistMatchesDirector(a.artist, composer)) sc += 8
+                        if (!langWord.isNullOrBlank()) {
+                            if (a.name.contains(langWord, true) || a.genre.contains(langWord, true)) sc += 14
+                            if (otherLangs.any { ol -> a.name.contains(ol, true) || a.genre.contains(ol, true) }) sc -= 14
+                        }
                         sc
                     }
                     val chosen = strictMatches.firstOrNull() ?: return@submit null to emptyList()
-                    val tracks = fetchAlbumTracksSync(chosen.collectionId, personHint)
-                    chosen.copy(trackCount = tracks.size) to tracks
+                    val tracks = fetchAlbumTracksSync(chosen.collectionId, composer)
+                    val bestArt = localizedMovie.displayPosterForLanguage(activeLang) ?: chosen.artworkUrl
+                    chosen.copy(
+                        artist = composer?.takeIf { it.isNotBlank() } ?: chosen.artist,
+                        trackCount = tracks.size,
+                        artworkUrl = chosen.artworkUrl ?: bestArt
+                    ) to tracks
                 } catch (_: Throwable) {
                     null to emptyList()
                 }
@@ -1598,7 +1954,7 @@ Query: $query"""
             personNetExecutor.submit<Pair<GlobalAlbum?, List<GlobalTrack>>> {
                 try {
                     val hits = (queryJioSaavnAlbums(saavnPrimaryQ, limit = 8) +
-                        queryJioSaavnAlbums(movie.title, limit = 8))
+                        queryJioSaavnAlbums(localizedMovie.title, limit = 8))
                         .distinctBy { it.collectionId }
                     val strictSaavn = hits.filter { a ->
                         val na = normalizeAlbumTitleForStrictMatch(a.name)
@@ -1607,19 +1963,25 @@ Query: $query"""
                                 na.startsWith(normMovie) &&
                                 !na.removePrefix(normMovie).trim().matches(Regex("""^\d+.*"""))
                             )
-                        val yearOk = movie.year == null || a.year == null || kotlin.math.abs(a.year - movie.year) <= 2
+                        val yearOk = localizedMovie.year == null || a.year == null || kotlin.math.abs(a.year - localizedMovie.year) <= 2
                         titleOk && yearOk
                     }.sortedByDescending { a ->
                         var sc = 0
                         if (normalizeAlbumTitleForStrictMatch(a.name) == normMovie) sc += 6
                         if (a.trackCount >= 3) sc += 8
-                        if (movie.year != null && a.year == movie.year) sc += 5
-                        if (movie.language.isNotBlank() && a.genre.contains(movie.language, true)) sc += 3
+                        if (localizedMovie.year != null && a.year == localizedMovie.year) sc += 5
+                        if (!langWord.isNullOrBlank()) {
+                            if (a.genre.contains(langWord, true) || a.name.contains(langWord, true)) sc += 12
+                            if (otherLangs.any { ol -> a.genre.contains(ol, true) || a.name.contains(ol, true) }) sc -= 12
+                        }
                         sc
                     }
                     val chosen = strictSaavn.firstOrNull() ?: return@submit null to emptyList()
-                    val sTracks = fetchJioSaavnAlbumTracks(chosen.collectionId, personHint)
-                    chosen.copy(trackCount = sTracks.size) to sTracks
+                    val sTracks = fetchJioSaavnAlbumTracks(chosen.collectionId, composer)
+                    chosen.copy(
+                        artist = composer?.takeIf { it.isNotBlank() } ?: chosen.artist,
+                        trackCount = sTracks.size
+                    ) to sTracks
                 } catch (_: Throwable) {
                     null to emptyList()
                 }
@@ -1640,7 +2002,10 @@ Query: $query"""
             svFut?.cancel(true); null to emptyList()
         }
 
-        if (itAlb != null && cleanItTracks.size >= 2 && (svTracks.size <= cleanItTracks.size || !itAlb.name.contains("single", true))) {
+        val itMatchesDesiredLang = langWord.isNullOrBlank() || (itAlb != null && !otherLangs.any { ol -> itAlb.name.contains(ol, true) })
+        if (itAlb != null && cleanItTracks.size >= 2 && itMatchesDesiredLang &&
+            (svTracks.size <= cleanItTracks.size || !itAlb.name.contains("single", true))
+        ) {
             return itAlb to cleanItTracks
         }
         if (svAlb != null && svTracks.isNotEmpty()) {
@@ -1653,13 +2018,13 @@ Query: $query"""
         val wikiFut = runCatching {
             personNetExecutor.submit<List<GlobalTrack>> {
                 try {
-                    val wikiTitles = fetchWikipediaSoundtrackTitles(movie)
+                    val wikiTitles = fetchWikipediaSoundtrackTitles(localizedMovie)
                     wikiTitles.take(8).mapNotNull { sTitle ->
-                        val itHits = queryItunesSongs("$sTitle ${movie.title}", limit = 4, country = "IN", directorHint = personHint)
+                        val itHits = queryItunesSongs("$sTitle ${localizedMovie.title}", limit = 4, country = "IN", directorHint = composer)
                         itHits.firstOrNull {
                             normalizeAlbumTitleForStrictMatch(it.album).contains(normMovie) ||
                                 it.title.lowercase().contains(sTitle.lowercase().take(6))
-                        } ?: queryJioSaavnSongs("$sTitle ${movie.title}", limit = 3).firstOrNull()
+                        } ?: queryJioSaavnSongs("$sTitle ${localizedMovie.title}", limit = 3).firstOrNull()
                     }.distinctBy { dedupSongKey(it) }
                 } catch (_: Throwable) {
                     emptyList()
@@ -1679,12 +2044,12 @@ Query: $query"""
             val first = foundFromWiki.first()
             return GlobalAlbum(
                 collectionId = first.collectionId,
-                name = movie.title,
-                artist = personHint ?: first.artist,
-                year = movie.year ?: first.year,
-                genre = movie.language.ifBlank { first.genre },
+                name = localizedMovie.displayTitleForLanguage(activeLang),
+                artist = composer ?: first.artist,
+                year = localizedMovie.year ?: first.year,
+                genre = langWord ?: first.genre,
                 trackCount = foundFromWiki.size,
-                artworkUrl = movie.artworkUrl ?: first.artworkUrl
+                artworkUrl = localizedMovie.displayPosterForLanguage(activeLang) ?: first.artworkUrl
             ) to foundFromWiki
         }
         return null to emptyList()
@@ -2733,7 +3098,7 @@ Query: $query"""
             val conn = (URL(url).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 5000
                 readTimeout = 7000
-                setRequestProperty("User-Agent", "AppleMusicOffline/2.2")
+                setRequestProperty("User-Agent", "AppleMusicOffline/2.3")
             }
             if (conn.responseCode !in 200..299) {
                 conn.disconnect()
@@ -2748,7 +3113,7 @@ Query: $query"""
                     if (obj.optString("wrapperType") != "track") continue
                     parseTrack(obj, directorHint)?.let { add(it) }
                 }
-            }
+            }.sortedWith(compareBy<GlobalTrack> { it.discNumber }.thenBy { it.trackNumber })
         }.getOrDefault(emptyList())
     }
 
@@ -3103,7 +3468,7 @@ Query: $query"""
         val rawTitle = obj.optString("trackName", "").trim()
         if (id == 0L || rawTitle.isBlank()) return null
         val art100 = obj.optString("artworkUrl100", "")
-        val artHd = if (art100.isNotBlank()) art100.replace("100x100bb", "1200x1200bb") else null
+        val artHd = if (art100.isNotBlank()) art100.replace("100x100", "600x600") else null
         return GlobalTrack(
             trackId = id,
             title = SmartMetadataScanner.cleanSongTitleOnly(rawTitle).ifBlank { rawTitle },
@@ -3115,7 +3480,9 @@ Query: $query"""
             durationMs = obj.optLong("trackTimeMillis", 0L),
             artworkUrl = artHd,
             previewUrl = obj.optString("previewUrl", "").takeIf { it.startsWith("http", true) },
-            musicDirectorHint = directorHint
+            musicDirectorHint = directorHint,
+            trackNumber = obj.optInt("trackNumber", 0),
+            discNumber = obj.optInt("discNumber", 1)
         )
     }
 
