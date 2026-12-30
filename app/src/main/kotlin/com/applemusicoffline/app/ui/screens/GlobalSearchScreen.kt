@@ -859,13 +859,13 @@ fun GlobalSearchScreen(
             sessionState.visibleMoviesLimitState.value = 25
         }
         loadStatusText = "Loading ${dir.name}'s movies…"
-        personLiveStage = "starting · v2.3.9"
+        personLiveStage = "starting · v2.4.0"
         val watchdog = launch {
             delay(15_000L)
             if (isLoading && selectedDirector?.name == dir.name) {
                 isLoading = false
                 if (personMovies.isEmpty() && personLoadError == null) {
-                    personLoadError = "v2.3.9 · Timed out (>15s). Tap Retry."
+                    personLoadError = "v2.4.0 · Timed out (>15s). Tap Retry."
                 }
             }
         }
@@ -896,7 +896,7 @@ fun GlobalSearchScreen(
         } catch (ce: kotlinx.coroutines.CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            personLoadError = "v2.3.9 crash: ${t.javaClass.simpleName}: ${t.message?.take(60).orEmpty()}"
+            personLoadError = "v2.4.0 crash: ${t.javaClass.simpleName}: ${t.message?.take(60).orEmpty()}"
         } finally {
             watchdog.cancel()
             isLoading = false
@@ -944,13 +944,13 @@ fun GlobalSearchScreen(
             sessionState.visibleMoviesLimitState.value = 25
         }
         loadStatusText = "Loading ${actor.name}'s movies…"
-        personLiveStage = "starting · v2.3.9"
+        personLiveStage = "starting · v2.4.0"
         val watchdog = launch {
             delay(15_000L)
             if (isLoading && selectedActor?.name == actor.name) {
                 isLoading = false
                 if (personMovies.isEmpty() && personLoadError == null) {
-                    personLoadError = "v2.3.9 · Timed out (>15s). Tap Retry."
+                    personLoadError = "v2.4.0 · Timed out (>15s). Tap Retry."
                 }
             }
         }
@@ -981,7 +981,7 @@ fun GlobalSearchScreen(
         } catch (ce: kotlinx.coroutines.CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            personLoadError = "v2.3.9 crash: ${t.javaClass.simpleName}: ${t.message?.take(60).orEmpty()}"
+            personLoadError = "v2.4.0 crash: ${t.javaClass.simpleName}: ${t.message?.take(60).orEmpty()}"
         } finally {
             watchdog.cancel()
             isLoading = false
@@ -1890,7 +1890,7 @@ fun GlobalSearchScreen(
                                 fontSize = 13.sp
                             )
                             Text(
-                                personLiveStage.ifBlank { "Checking Apple Music & Wikipedia" } + " · v2.3.9",
+                                personLiveStage.ifBlank { "Checking Apple Music & Wikipedia" } + " · v2.4.0",
                                 color = AppleTextSecondary.copy(alpha = 0.65f),
                                 fontSize = 11.sp,
                                 textAlign = TextAlign.Center,
@@ -1903,7 +1903,7 @@ fun GlobalSearchScreen(
                                             .clip(RoundedCornerShape(18.dp))
                                             .background(AppleCardElevated)
                                             .clickable {
-                                                val msg = "v2.3.9 · ${elapsedSec}s · ${personLiveStage.ifBlank { "init" }}"
+                                                val msg = "v2.4.0 · ${elapsedSec}s · ${personLiveStage.ifBlank { "init" }}"
                                                 GlobalMusicClient.copyToClipboard(context, "Discover Diagnostic", msg)
                                                 Toast.makeText(context, "Diagnostic copied", Toast.LENGTH_SHORT).show()
                                             }
@@ -1927,7 +1927,7 @@ fun GlobalSearchScreen(
                 } else if (filteredMovies.isEmpty()) {
                     val diagText = personLoadError?.takeIf { it.isNotBlank() }
                         ?: GlobalMusicClient.lastPersonLoadSummary.takeIf { it.isNotBlank() }
-                        ?: "v2.3.9 · No response details"
+                        ?: "v2.4.0 · No response details"
                     Box(Modifier.weight(1f).fillMaxWidth().padding(28.dp), contentAlignment = Alignment.Center) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             Text(
@@ -3943,6 +3943,11 @@ private fun TelegramSendBuilderSheet(
             language = selectedLang
         )
     }
+    var editableMessage by remember(track.trackId) { mutableStateOf(builtMessage) }
+    LaunchedEffect(builtMessage) {
+        editableMessage = builtMessage
+    }
+    val finalMessage = editableMessage.trim().ifBlank { builtMessage }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -3964,19 +3969,45 @@ private fun TelegramSendBuilderSheet(
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(12.dp))
                     .background(Color(0xFF101014))
-                    .padding(12.dp),
+                    .border(0.6.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(12.dp))
+                    .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    builtMessage,
-                    color = Color.White,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.weight(1f)
-                )
+                Box(modifier = Modifier.weight(1f)) {
+                    if (editableMessage.isEmpty()) {
+                        Text(
+                            "Type or select fields below…",
+                            color = AppleTextSecondary.copy(alpha = 0.7f),
+                            fontSize = 14.sp
+                        )
+                    }
+                    BasicTextField(
+                        value = editableMessage,
+                        onValueChange = { editableMessage = it },
+                        textStyle = TextStyle(
+                            color = Color.White,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            lineHeight = 20.sp
+                        ),
+                        cursorBrush = SolidColor(TelegramAccent),
+                        maxLines = 3,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                if (editableMessage != builtMessage) {
+                    IconButton(onClick = { editableMessage = builtMessage }) {
+                        Icon(Icons.Rounded.Refresh, "Reset", tint = AppleTextSecondary, modifier = Modifier.size(18.dp))
+                    }
+                }
+                if (editableMessage.isNotEmpty()) {
+                    IconButton(onClick = { editableMessage = "" }) {
+                        Icon(Icons.Rounded.Close, "Clear", tint = AppleTextSecondary, modifier = Modifier.size(18.dp))
+                    }
+                }
                 IconButton(onClick = {
-                    GlobalMusicClient.copyToClipboard(context, "Telegram Query", builtMessage)
-                    Toast.makeText(context, "Copied: $builtMessage", Toast.LENGTH_SHORT).show()
+                    GlobalMusicClient.copyToClipboard(context, "Telegram Query", finalMessage)
+                    Toast.makeText(context, "Copied: $finalMessage", Toast.LENGTH_SHORT).show()
                 }) {
                     Icon(Icons.Rounded.ContentCopy, "Copy", tint = Color.White, modifier = Modifier.size(18.dp))
                 }
@@ -4016,11 +4047,11 @@ private fun TelegramSendBuilderSheet(
                         if (!config.hasUsername) {
                             onOpenSettings()
                         } else {
-                            val ok = GlobalMusicClient.openTelegramBotChat(context, config.cleanUsername, builtMessage)
+                            val ok = GlobalMusicClient.openTelegramBotChat(context, config.cleanUsername, finalMessage)
                             if (config.hasOwnBotApi) {
                                 // Also send via Bot API automatically in the background!
                                 scope.launch {
-                                    val (_, apiMsg) = GlobalMusicClient.sendViaOwnBotApi(config, builtMessage)
+                                    val (_, apiMsg) = GlobalMusicClient.sendViaOwnBotApi(config, finalMessage)
                                     statusText = apiMsg
                                 }
                             }

@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -36,6 +37,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowDownward
@@ -67,6 +69,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -77,8 +80,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -138,6 +143,11 @@ fun TelegramRealAudioQuerySheet(
             language = selectedLang
         )
     }
+    var editableQuery by remember(track.trackId) { mutableStateOf(builtQuery) }
+    LaunchedEffect(builtQuery) {
+        editableQuery = builtQuery
+    }
+    val finalQuery = editableQuery.trim().ifBlank { builtQuery }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -161,6 +171,7 @@ fun TelegramRealAudioQuerySheet(
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
+                .imePadding()
                 .padding(horizontal = 20.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
@@ -177,7 +188,7 @@ fun TelegramRealAudioQuerySheet(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        "Select details to send to @$botUsername",
+                        "Select checkboxes or tap box to edit for @$botUsername",
                         color = AppleTextSecondary,
                         fontSize = 12.sp,
                         maxLines = 1,
@@ -186,23 +197,64 @@ fun TelegramRealAudioQuerySheet(
                 }
             }
 
-            // Query Preview Pill (frosted dark inset)
-            Box(
+            // Editable Query Field (checkboxes auto-fill it, keyboard edits freely!)
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(14.dp))
                     .background(Color(0xFF0D0D10))
-                    .border(0.6.dp, GlassHairline, RoundedCornerShape(14.dp))
-                    .padding(horizontal = 14.dp, vertical = 12.dp)
+                    .border(0.6.dp, GlassSpecular, RoundedCornerShape(14.dp))
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    builtQuery,
-                    color = Color.White,
-                    fontSize = 14.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Box(modifier = Modifier.weight(1f)) {
+                    if (editableQuery.isEmpty()) {
+                        Text(
+                            "Type or select fields below…",
+                            color = AppleTextSecondary.copy(alpha = 0.7f),
+                            fontSize = 14.sp
+                        )
+                    }
+                    BasicTextField(
+                        value = editableQuery,
+                        onValueChange = { editableQuery = it },
+                        textStyle = TextStyle(
+                            color = Color.White,
+                            fontSize = 14.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            lineHeight = 20.sp
+                        ),
+                        cursorBrush = SolidColor(AppleRed),
+                        maxLines = 3,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                if (editableQuery != builtQuery) {
+                    Spacer(Modifier.width(6.dp))
+                    Icon(
+                        Icons.Rounded.Refresh,
+                        contentDescription = "Reset from checkboxes",
+                        tint = AppleTextSecondary,
+                        modifier = Modifier
+                            .size(20.dp)
+                            .clip(CircleShape)
+                            .clickable { editableQuery = builtQuery }
+                            .padding(2.dp)
+                    )
+                }
+                if (editableQuery.isNotEmpty()) {
+                    Spacer(Modifier.width(6.dp))
+                    Icon(
+                        Icons.Rounded.Close,
+                        contentDescription = "Clear",
+                        tint = AppleTextSecondary,
+                        modifier = Modifier
+                            .size(20.dp)
+                            .clip(CircleShape)
+                            .clickable { editableQuery = "" }
+                            .padding(2.dp)
+                    )
+                }
             }
 
             // Grouped Apple Music checkbox card
@@ -266,7 +318,7 @@ fun TelegramRealAudioQuerySheet(
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(16.dp))
                     .background(Brush.horizontalGradient(listOf(AppleRed, Color(0xFFFF375F))))
-                    .clickable { onSearch(builtQuery) }
+                    .clickable { onSearch(finalQuery) }
                     .padding(vertical = 14.dp),
                 contentAlignment = Alignment.Center
             ) {
@@ -287,7 +339,7 @@ fun TelegramRealAudioQuerySheet(
                     .clip(RoundedCornerShape(16.dp))
                     .background(Color(0xFF1A3242))
                     .border(0.6.dp, Color(0xFF38A7E5).copy(alpha = 0.45f), RoundedCornerShape(16.dp))
-                    .clickable { onOpenTelegramChat(builtQuery) }
+                    .clickable { onOpenTelegramChat(finalQuery) }
                     .padding(vertical = 13.dp),
                 contentAlignment = Alignment.Center
             ) {
