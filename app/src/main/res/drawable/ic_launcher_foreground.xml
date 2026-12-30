@@ -1,0 +1,24 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!--
+      Mathematically centered by inked center-of-mass (52.6, 51.8) -> (54.0, 54.0).
+      Outer group handles translate, inner group handles scale so every Android launcher
+      (Samsung One UI, Pixel, OnePlus, Xiaomi) applies the exact same transform order.
+    -->
+    <group
+        android:translateX="1.4"
+        android:translateY="2.2">
+        <group
+            android:pivotX="52.6"
+            android:pivotY="51.8"
+            android:scaleX="0.76"
+            android:scaleY="0.76">
+            <path
+                android:fillColor="#FFFFFFFF"
+                android:pathData="M68.5,27.5 L41.5,33.2 C39.9,33.5 38.8,34.9 38.8,36.5 L38.8,63.2 C37.2,62.3 35.1,62.0 32.8,62.6 C28.5,63.7 25.7,67.5 26.6,71.1 C27.5,74.7 31.7,76.8 36.0,75.7 C40.1,74.7 42.9,71.2 42.6,67.7 L42.6,45.5 L67.6,40.3 L67.6,57.5 C66.0,56.6 63.9,56.3 61.6,56.9 C57.3,58.0 54.5,61.8 55.4,65.4 C56.3,69.0 60.5,71.1 64.8,70.0 C68.9,69.0 71.7,65.5 71.4,62.0 L71.4,30.2 C71.4,28.4 70.0,27.2 68.5,27.5 Z" />
+        </group>
+    </group>
+</vector>
