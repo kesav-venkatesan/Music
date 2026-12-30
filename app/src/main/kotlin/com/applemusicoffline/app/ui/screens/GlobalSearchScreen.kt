@@ -333,6 +333,18 @@ fun GlobalSearchScreen(
     var directors by remember { mutableStateOf(GlobalMusicClient.cachedDirectors ?: GlobalMusicClient.CURATED_DIRECTORS) }
     var actors by remember { mutableStateOf(GlobalMusicClient.cachedActors ?: GlobalMusicClient.CURATED_ACTORS) }
     var actresses by remember { mutableStateOf(GlobalMusicClient.cachedActresses ?: GlobalMusicClient.CURATED_ACTRESSES) }
+    var portraitsReady by remember {
+        mutableStateOf(
+            GlobalMusicClient.cachedDirectors != null &&
+                GlobalMusicClient.cachedActors != null &&
+                GlobalMusicClient.cachedActresses != null
+        )
+    }
+    var isLoadingPortraits by remember { mutableStateOf(!portraitsReady) }
+    var portraitsFailed by remember { mutableStateOf(false) }
+    var portraitReloadNonce by remember { mutableStateOf(0) }
+    var portraitElapsedSec by remember { mutableStateOf(0) }
+    var aiMatchRevision by remember { mutableStateOf(0) }
     var matchedPeople by sessionState.matchedPeopleState
     var personMovies by sessionState.personMoviesState
     var pagedTailMovies by sessionState.pagedTailMoviesState
@@ -509,15 +521,10 @@ fun GlobalSearchScreen(
         activeDetailAlbum = null
         activeDetailMovieRef = null
         activeDetailTrack = track
-        activeAlbumTracks = emptyList()
+        // Opening a single song must show ONLY that song, never its parent album/playlist!
+        activeAlbumTracks = listOf(track)
+        isLoadingAlbumTracks = false
         runCatching { sessionState.detailListState.requestScrollToItem(0) }
-        if (track.collectionId != 0L) {
-            scope.launch {
-                isLoadingAlbumTracks = true
-                activeAlbumTracks = GlobalMusicClient.fetchAlbumTracks(track.collectionId, track.musicDirectorHint)
-                isLoadingAlbumTracks = false
-            }
-        }
     }
 
     fun openAlbumDetail(album: GlobalAlbum) {
@@ -627,8 +634,8 @@ fun GlobalSearchScreen(
                 detailAlb != null && detailAlb.collectionId != 0L -> {
                     activeAlbumTracks = GlobalMusicClient.fetchAlbumTracks(detailAlb.collectionId)
                 }
-                detailTrk != null && detailTrk.collectionId != 0L -> {
-                    activeAlbumTracks = GlobalMusicClient.fetchAlbumTracks(detailTrk.collectionId, detailTrk.musicDirectorHint)
+                detailTrk != null -> {
+                    activeAlbumTracks = listOf(detailTrk)
                 }
                 detailAlb != null -> {
                     val m = PersonMovie(detailAlb.name, detailAlb.year, detailAlb.genre)
@@ -727,23 +734,62 @@ fun GlobalSearchScreen(
         }
     }
 
-    val findCloudMatch: (GlobalTrack) -> Song? = remember(cloudSongs, manualDiscoverLinks) {
+    val findCloudMatch: (GlobalTrack) -> Song? = remember(cloudSongs, manualDiscoverLinks, aiMatchRevision) {
         { track: GlobalTrack ->
             com.applemusicoffline.app.data.FirebaseCatalogStore.findMatchingCloudSong(track, cloudSongs, manualDiscoverLinks)
         }
     }
 
+    // Silent background match pass for visible tracks across compilations & spelling differences (no "AI" text shown!)
+    LaunchedEffect(activeAlbumTracks, tracks, cloudSongs, geminiApiKey, selectedGeminiModel) {
+        if (geminiApiKey.isBlank() || cloudSongs.isEmpty()) return@LaunchedEffect
+        val targetTracks = (activeAlbumTracks + tracks.take(25)).distinctBy { it.trackId }
+        if (targetTracks.isEmpty()) return@LaunchedEffect
+        delay(450L)
+        val newlyFound = com.applemusicoffline.app.data.FirebaseCatalogStore.silentAiIdentifyCloudMatches(
+            tracks = targetTracks,
+            cloudSongs = cloudSongs,
+            manualLinks = manualDiscoverLinks,
+            apiKey = geminiApiKey,
+            selectedModel = selectedGeminiModel
+        )
+        if (newlyFound > 0) aiMatchRevision++
+    }
+
+    LaunchedEffect(isLoadingPortraits, portraitReloadNonce) {
+        if (!isLoadingPortraits) {
+            portraitElapsedSec = 0
+            return@LaunchedEffect
+        }
+        portraitElapsedSec = 0
+        while (isLoadingPortraits) {
+            delay(1_000L)
+            portraitElapsedSec++
+        }
+    }
+
     // Load cached/Wikipedia/Wikimedia/iTunes HD portraits IN PARALLEL ONCE per app session!
-    LaunchedEffect(Unit) {
-        if (GlobalMusicClient.cachedDirectors == null) {
-            launch { directors = GlobalMusicClient.loadDirectorPortraits(context) }
+    // Discover Home stays on a clean loading screen until directors, actors & actresses portraits load.
+    LaunchedEffect(portraitReloadNonce) {
+        if (portraitsReady) return@LaunchedEffect
+        isLoadingPortraits = true
+        portraitsFailed = false
+        val dJob = launch { directors = GlobalMusicClient.loadDirectorPortraits(context) }
+        val aJob = launch { actors = GlobalMusicClient.loadActorPortraits(context) }
+        val acJob = launch { actresses = GlobalMusicClient.loadActressPortraits(context) }
+        dJob.join()
+        aJob.join()
+        acJob.join()
+        val dOk = directors.any { it.portraitPath != null }
+        val aOk = actors.any { it.portraitPath != null }
+        val acOk = actresses.any { it.portraitPath != null }
+        if (dOk && aOk && acOk) {
+            portraitsReady = true
+            portraitsFailed = false
+        } else {
+            portraitsFailed = true
         }
-        if (GlobalMusicClient.cachedActors == null) {
-            launch { actors = GlobalMusicClient.loadActorPortraits(context) }
-        }
-        if (GlobalMusicClient.cachedActresses == null) {
-            launch { actresses = GlobalMusicClient.loadActressPortraits(context) }
-        }
+        isLoadingPortraits = false
     }
 
     val filteredMovies = remember(personMovies, pagedTailMovies, selectedLanguage, movieSortOrder, movieMiniFilter) {
@@ -793,13 +839,13 @@ fun GlobalSearchScreen(
             sessionState.visibleMoviesLimitState.value = 25
         }
         loadStatusText = "Loading ${dir.name}'s movies…"
-        personLiveStage = "starting · v2.3.7"
+        personLiveStage = "starting · v2.3.8"
         val watchdog = launch {
             delay(15_000L)
             if (isLoading && selectedDirector?.name == dir.name) {
                 isLoading = false
                 if (personMovies.isEmpty() && personLoadError == null) {
-                    personLoadError = "v2.3.7 · Timed out (>15s). Tap Retry."
+                    personLoadError = "v2.3.8 · Timed out (>15s). Tap Retry."
                 }
             }
         }
@@ -830,7 +876,7 @@ fun GlobalSearchScreen(
         } catch (ce: kotlinx.coroutines.CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            personLoadError = "v2.3.7 crash: ${t.javaClass.simpleName}: ${t.message?.take(60).orEmpty()}"
+            personLoadError = "v2.3.8 crash: ${t.javaClass.simpleName}: ${t.message?.take(60).orEmpty()}"
         } finally {
             watchdog.cancel()
             isLoading = false
@@ -878,13 +924,13 @@ fun GlobalSearchScreen(
             sessionState.visibleMoviesLimitState.value = 25
         }
         loadStatusText = "Loading ${actor.name}'s movies…"
-        personLiveStage = "starting · v2.3.7"
+        personLiveStage = "starting · v2.3.8"
         val watchdog = launch {
             delay(15_000L)
             if (isLoading && selectedActor?.name == actor.name) {
                 isLoading = false
                 if (personMovies.isEmpty() && personLoadError == null) {
-                    personLoadError = "v2.3.7 · Timed out (>15s). Tap Retry."
+                    personLoadError = "v2.3.8 · Timed out (>15s). Tap Retry."
                 }
             }
         }
@@ -915,7 +961,7 @@ fun GlobalSearchScreen(
         } catch (ce: kotlinx.coroutines.CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            personLoadError = "v2.3.7 crash: ${t.javaClass.simpleName}: ${t.message?.take(60).orEmpty()}"
+            personLoadError = "v2.3.8 crash: ${t.javaClass.simpleName}: ${t.message?.take(60).orEmpty()}"
         } finally {
             watchdog.cancel()
             isLoading = false
@@ -1479,6 +1525,73 @@ fun GlobalSearchScreen(
 
             // Content area
             if (query.isBlank() && selectedDirector == null && selectedActor == null) {
+                if (!portraitsReady) {
+                    Box(Modifier.weight(1f).fillMaxWidth().padding(28.dp), contentAlignment = Alignment.Center) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(14.dp)
+                        ) {
+                            if (isLoadingPortraits) {
+                                CircularProgressIndicator(color = AppleRed, strokeWidth = 2.6.dp, modifier = Modifier.size(34.dp))
+                                Text(
+                                    if (portraitElapsedSec >= 2) "Loading Discover… (${portraitElapsedSec}s)" else "Loading Discover…",
+                                    color = Color.White,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    "Fetching music directors, actors & actresses",
+                                    color = AppleTextSecondary,
+                                    fontSize = 12.5.sp,
+                                    textAlign = TextAlign.Center
+                                )
+                                if (portraitElapsedSec >= 6) {
+                                    Box(
+                                        modifier = Modifier
+                                            .padding(top = 4.dp)
+                                            .clip(RoundedCornerShape(20.dp))
+                                            .background(AppleCardElevated)
+                                            .clickable { portraitReloadNonce++ }
+                                            .padding(horizontal = 20.dp, vertical = 9.dp)
+                                    ) {
+                                        Text("Reload", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+                            } else if (portraitsFailed) {
+                                Icon(Icons.Rounded.Refresh, null, tint = AppleTextSecondary, modifier = Modifier.size(34.dp))
+                                Text(
+                                    "Couldn't load artist images",
+                                    color = Color.White,
+                                    fontSize = 15.5.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    "Check your connection and tap Reload.",
+                                    color = AppleTextSecondary,
+                                    fontSize = 12.5.sp,
+                                    textAlign = TextAlign.Center
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(20.dp))
+                                        .background(AppleRed)
+                                        .clickable { portraitReloadNonce++ }
+                                        .padding(horizontal = 24.dp, vertical = 10.dp)
+                                ) {
+                                    Text("Reload", color = Color.White, fontSize = 13.5.sp, fontWeight = FontWeight.Bold)
+                                }
+                                Text(
+                                    "Open without images",
+                                    color = AppleTextSecondary.copy(alpha = 0.8f),
+                                    fontSize = 12.sp,
+                                    modifier = Modifier
+                                        .clickable { portraitsReady = true }
+                                        .padding(top = 2.dp, bottom = 2.dp, start = 8.dp, end = 8.dp)
+                                )
+                            }
+                        }
+                    }
+                } else {
                 LazyColumn(
                     state = sessionState.homeListState,
                     modifier = Modifier.weight(1f).fillMaxWidth(),
@@ -1639,6 +1752,7 @@ fun GlobalSearchScreen(
                         }
                     }
                 }
+                }
             } else if ((selectedDirector != null || selectedActor != null) && query.isBlank()) {
                 // INSTANT MOVIE-FIRST DISCOGRAPHY / FILMOGRAPHY VIEW!
                 val personHint = selectedDirector?.name ?: selectedActor?.name
@@ -1756,7 +1870,7 @@ fun GlobalSearchScreen(
                                 fontSize = 13.sp
                             )
                             Text(
-                                personLiveStage.ifBlank { "Checking Apple Music & Wikipedia" } + " · v2.3.7",
+                                personLiveStage.ifBlank { "Checking Apple Music & Wikipedia" } + " · v2.3.8",
                                 color = AppleTextSecondary.copy(alpha = 0.65f),
                                 fontSize = 11.sp,
                                 textAlign = TextAlign.Center,
@@ -1769,7 +1883,7 @@ fun GlobalSearchScreen(
                                             .clip(RoundedCornerShape(18.dp))
                                             .background(AppleCardElevated)
                                             .clickable {
-                                                val msg = "v2.3.7 · ${elapsedSec}s · ${personLiveStage.ifBlank { "init" }}"
+                                                val msg = "v2.3.8 · ${elapsedSec}s · ${personLiveStage.ifBlank { "init" }}"
                                                 GlobalMusicClient.copyToClipboard(context, "Discover Diagnostic", msg)
                                                 Toast.makeText(context, "Diagnostic copied", Toast.LENGTH_SHORT).show()
                                             }
@@ -1793,7 +1907,7 @@ fun GlobalSearchScreen(
                 } else if (filteredMovies.isEmpty()) {
                     val diagText = personLoadError?.takeIf { it.isNotBlank() }
                         ?: GlobalMusicClient.lastPersonLoadSummary.takeIf { it.isNotBlank() }
-                        ?: "v2.3.7 · No response details"
+                        ?: "v2.3.8 · No response details"
                     Box(Modifier.weight(1f).fillMaxWidth().padding(28.dp), contentAlignment = Alignment.Center) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             Text(

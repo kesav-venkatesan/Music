@@ -1101,37 +1101,85 @@ object FirebaseCatalogStore {
         return updated
     }
 
+    private val aiCloudMatchCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val COMPILATION_ALBUM_REGEX = Regex(
+        """\b(?:best\s+of|hits|essentials?|greatest|collection|evergreen|top\s+\d+|playlist|super\s*hits?|melodies|anthology|favou?rites?|all[- ]?time|classics|timeless|golden|mega|memories|love\s+songs|sad\s+songs|party|chill|acoustic|unplugged|remix(?:es)?|vol\.?\s*\d*|radio|fm|ungaludan|various\s+artists|essential|soundtrack\s+collection)\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val MATCH_NORM_REGEX = Regex("[^a-z0-9]")
+    private val ARTIST_SPLIT_REGEX = Regex("[,&/;·]")
+
+    private fun phoneticSongKey(raw: String): String {
+        val base = SmartMetadataScanner.cleanSongTitleOnly(raw).lowercase().replace(MATCH_NORM_REGEX, "")
+        if (base.isBlank()) return ""
+        return base
+            .replace("thamizh", "tamil")
+            .replace("tamizh", "tamil")
+            .replace("bh", "b")
+            .replace("dh", "d")
+            .replace("gh", "g")
+            .replace("kh", "k")
+            .replace("th", "t")
+            .replace("zh", "z")
+            .replace("sh", "s")
+            .replace("ph", "f")
+            .replace("ae", "e")
+            .replace("aa", "a")
+            .replace("ee", "i")
+            .replace("oo", "u")
+            .replace("ai", "i")
+            .replace(Regex("""([a-z])\1+"""), "$1")
+    }
+
+    private fun cloudSongRef(song: Song): String =
+        song.telegramFileId?.takeIf { it.isNotBlank() } ?: song.id.toString()
+
+    fun clearAiMatchCache() {
+        aiCloudMatchCache.clear()
+    }
+
     fun findMatchingCloudSong(
         track: GlobalTrack,
         cloudSongs: List<Song>,
         manualLinks: Map<String, String> = emptyMap()
     ): Song? {
+        val reqKey = buildRequestKey(track)
         if (manualLinks.isNotEmpty()) {
-            val ref = manualLinks[buildRequestKey(track)]
+            val ref = manualLinks[reqKey]
             if (!ref.isNullOrBlank()) {
                 val manualMatch = cloudSongs.firstOrNull { s ->
-                    s.isCloudStream && (
-                        (!s.telegramFileId.isNullOrBlank() && s.telegramFileId == ref) ||
-                            s.id.toString() == ref
-                        )
+                    s.isCloudStream && (cloudSongRef(s) == ref || s.id.toString() == ref)
                 }
                 if (manualMatch != null) return manualMatch
             }
         }
-        val normRegex = Regex("[^a-z0-9]")
+        val aiRef = aiCloudMatchCache[reqKey]
+        if (!aiRef.isNullOrBlank()) {
+            val aiHit = cloudSongs.firstOrNull { s ->
+                s.isCloudStream && (cloudSongRef(s) == aiRef || s.id.toString() == aiRef)
+            }
+            if (aiHit != null) return aiHit
+        }
+
         val genericAlbums = setOf("", "unknownalbum", "unknown", "single", "music", "ost")
         fun normTitle(raw: String): String =
-            SmartMetadataScanner.cleanSongTitleOnly(raw).lowercase().replace(normRegex, "")
+            SmartMetadataScanner.cleanSongTitleOnly(raw).lowercase().replace(MATCH_NORM_REGEX, "")
         fun normAlbum(raw: String): String =
-            if (raw.isBlank()) "" else SmartMetadataScanner.cleanMovieName(raw).lowercase().replace(normRegex, "")
+            if (raw.isBlank()) "" else SmartMetadataScanner.cleanMovieName(raw).lowercase().replace(MATCH_NORM_REGEX, "")
 
         val key = normTitle(track.title)
-        if (key.length < 3) return null
+        val pKey = phoneticSongKey(track.title)
+        if (key.length < 3 && pKey.length < 3) return null
         val candidates = cloudSongs.filter { s ->
             if (!s.isCloudStream) return@filter false
-            if (normTitle(s.title) == key) return@filter true
-            val fnTitle = normTitle(s.displayName.substringBeforeLast('.'))
-            fnTitle.length >= 4 && (fnTitle == key || (key.length >= 5 && fnTitle.contains(key)))
+            val st = normTitle(s.title)
+            val pst = phoneticSongKey(s.title)
+            if (st == key || (pKey.length >= 3 && pst == pKey)) return@filter true
+            val fnRaw = s.displayName.substringBeforeLast('.')
+            val fnTitle = normTitle(fnRaw)
+            val pFnTitle = phoneticSongKey(fnRaw)
+            (fnTitle.length >= 4 && (fnTitle == key || (key.length >= 5 && fnTitle.contains(key)))) ||
+                (pFnTitle.length >= 4 && pKey.length >= 5 && (pFnTitle == pKey || pFnTitle.contains(pKey)))
         }.sortedWith(
             compareByDescending<Song> { !it.telegramFileId.isNullOrBlank() || it.cloudProvider == "onedrive" }
                 .thenByDescending { if (it.cloudProvider == "onedrive") 0 else 1 }
@@ -1141,23 +1189,147 @@ object FirebaseCatalogStore {
         if (candidates.isEmpty()) return null
 
         val trackAlb = normAlbum(track.album)
+        val isTrackCompilation = COMPILATION_ALBUM_REGEX.containsMatchIn(track.album)
         val trackArtistTokens = track.artist.lowercase()
-            .split(',', '&', '/', ';', '·')
-            .map { it.replace(normRegex, "") }
-            .filter { it.length >= 3 }
+            .split(ARTIST_SPLIT_REGEX)
+            .map { it.replace(MATCH_NORM_REGEX, "") }
+            .filter { it.length >= 3 && it != "variousartists" && it != "unknownartist" }
 
+        fun artistOverlapCount(song: Song): Int {
+            val cArtNorm = song.artist.lowercase().replace(MATCH_NORM_REGEX, "")
+            if (cArtNorm.isBlank()) return 0
+            return trackArtistTokens.count { tok -> cArtNorm.contains(tok) }
+        }
+
+        // 1. Exact/substring album match (same movie)
         return candidates.firstOrNull { c ->
             val cAlb = normAlbum(c.album)
             trackAlb !in genericAlbums && cAlb !in genericAlbums &&
                 (trackAlb == cAlb || (minOf(trackAlb.length, cAlb.length) >= 3 && (trackAlb.contains(cAlb) || cAlb.contains(trackAlb))))
         } ?: candidates.firstOrNull { c ->
+            // 2. Title + Artist match across compilations like "Best of A.R. Rahman" vs "Mersal"!
             val cAlb = normAlbum(c.album)
-            val albumCompatible = trackAlb in genericAlbums || cAlb in genericAlbums
-            val cArtist = c.artist.lowercase().replace(normRegex, "")
-            albumCompatible && key.length >= 4 && trackArtistTokens.any { cArtist.contains(it) }
+            val isCloudCompilation = COMPILATION_ALBUM_REGEX.containsMatchIn(c.album)
+            val overlap = artistOverlapCount(c)
+            val albumRelaxed = trackAlb in genericAlbums || cAlb in genericAlbums || isTrackCompilation || isCloudCompilation
+            val strongArtist = overlap >= 2 || (overlap >= 1 && trackArtistTokens.any { it.length >= 6 && c.artist.lowercase().replace(MATCH_NORM_REGEX, "").contains(it) })
+            key.length >= 4 && ((albumRelaxed && overlap >= 1) || (key.length >= 5 && strongArtist))
+        } ?: candidates.firstOrNull { c ->
+            // 3. Same duration (±5s) when title already matched strictly/phonetically
+            track.durationMs > 30_000L && c.durationMs > 30_000L &&
+                kotlin.math.abs(track.durationMs - c.durationMs) <= 5_000L && key.length >= 5
         } ?: candidates.singleOrNull()?.takeIf { c ->
             val cAlb = normAlbum(c.album)
-            (trackAlb in genericAlbums || cAlb in genericAlbums) && key.length >= 5
+            (trackAlb in genericAlbums || cAlb in genericAlbums || isTrackCompilation) && key.length >= 5
+        }
+    }
+
+    /**
+     * Silently checks unmatched displayed tracks against plausible cloud library candidates
+     * using the configured Gemini model (no UI label or badge shown to the user).
+     * Caches confirmed matches and non-matches in RAM so each track is checked only once.
+     */
+    suspend fun silentAiIdentifyCloudMatches(
+        tracks: List<GlobalTrack>,
+        cloudSongs: List<Song>,
+        manualLinks: Map<String, String>,
+        apiKey: String,
+        selectedModel: String = SmartMetadataScanner.MODEL_AUTO
+    ): Int {
+        if (apiKey.isBlank() || tracks.isEmpty() || cloudSongs.isEmpty()) return 0
+        val cloudPool = cloudSongs.filter { it.isCloudStream }
+        if (cloudPool.isEmpty()) return 0
+
+        data class Probe(val reqKey: String, val track: GlobalTrack, val candidates: List<Song>)
+        val probes = mutableListOf<Probe>()
+        for (t in tracks.take(30)) {
+            val rk = buildRequestKey(t)
+            if (aiCloudMatchCache.containsKey(rk)) continue
+            if (findMatchingCloudSong(t, cloudPool, manualLinks) != null) continue
+            val tKey = phoneticSongKey(t.title)
+            val tPrefix = tKey.take(3)
+            val tWords = t.title.lowercase().split(Regex("""\s+""")).map { it.replace(MATCH_NORM_REGEX, "") }.filter { it.length >= 4 }
+            val tAlb = SmartMetadataScanner.cleanMovieName(t.album).lowercase().replace(MATCH_NORM_REGEX, "")
+            val cands = cloudPool.filter { s ->
+                val sKey = phoneticSongKey(s.title)
+                val sAlb = SmartMetadataScanner.cleanMovieName(s.album).lowercase().replace(MATCH_NORM_REGEX, "")
+                (tPrefix.length >= 3 && sKey.startsWith(tPrefix)) ||
+                    tWords.any { w -> s.title.lowercase().replace(MATCH_NORM_REGEX, "").contains(w) } ||
+                    (tAlb.length >= 4 && sAlb.isNotBlank() && (sAlb == tAlb || sAlb.contains(tAlb) || tAlb.contains(sAlb)) &&
+                        t.durationMs > 30_000L && s.durationMs > 30_000L && kotlin.math.abs(t.durationMs - s.durationMs) <= 10_000L)
+            }.take(6)
+            if (cands.isNotEmpty()) probes.add(Probe(rk, t, cands))
+            if (probes.size >= 12) break
+        }
+        if (probes.isEmpty()) return 0
+
+        val model = if (selectedModel.isNotBlank() && selectedModel != SmartMetadataScanner.MODEL_AUTO) {
+            selectedModel
+        } else SmartMetadataScanner.FREE_GEMINI_MODELS.first()
+
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                val queryJson = JSONArray().apply {
+                    probes.forEachIndexed { idx, p ->
+                        put(JSONObject().apply {
+                            put("i", idx)
+                            put("t", "${p.track.title} | ${p.track.artist} | ${p.track.album} | ${p.track.durationMs / 1000}s")
+                            put("c", JSONArray().apply {
+                                p.candidates.forEach { s ->
+                                    put(JSONObject().apply {
+                                        put("id", cloudSongRef(s))
+                                        put("t", "${s.title} | ${s.artist} | ${s.album} | ${s.durationMs / 1000}s")
+                                    })
+                                }
+                            })
+                        })
+                    }
+                }
+                val prompt = "Match each item's song `t` (title|artist|album|duration) to the exact same recording in `c` (ignoring spelling variations, transliterations, or compilation albums like 'Best of'). Do NOT match remixes, karaoke, or different songs. Return ONLY a raw JSON array: [{\"i\":0,\"id\":\"<matching id or empty string>\"}] with no markdown.\n$queryJson"
+                val payload = JSONObject().apply {
+                    put("contents", JSONArray().put(JSONObject().apply {
+                        put("parts", JSONArray().put(JSONObject().put("text", prompt)))
+                    }))
+                }.toString()
+                val conn = (URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=${URLEncoder.encode(apiKey.trim(), "UTF-8")}").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"; doOutput = true; connectTimeout = 5000; readTimeout = 10_000
+                    setRequestProperty("Content-Type", "application/json")
+                }
+                java.io.OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(payload) }
+                if (conn.responseCode !in 200..299) {
+                    conn.disconnect(); return@runCatching 0
+                }
+                val resp = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                conn.disconnect()
+                val text = JSONObject(resp).optJSONArray("candidates")?.optJSONObject(0)
+                    ?.optJSONObject("content")?.optJSONArray("parts")?.optJSONObject(0)
+                    ?.optString("text", "").orEmpty()
+                val s = text.indexOf('[')
+                val e = text.lastIndexOf(']')
+                if (s < 0 || e <= s) return@runCatching 0
+                val arr = JSONArray(text.substring(s, e + 1))
+                var newlyMatched = 0
+                val seenIdx = mutableSetOf<Int>()
+                for (k in 0 until arr.length()) {
+                    val o = arr.optJSONObject(k) ?: continue
+                    val idx = o.optInt("i", -1)
+                    if (idx !in probes.indices) continue
+                    seenIdx.add(idx)
+                    val matchId = o.optString("id", "").trim()
+                    val probe = probes[idx]
+                    val valid = matchId.isNotBlank() && probe.candidates.any { cloudSongRef(it) == matchId }
+                    if (valid) {
+                        aiCloudMatchCache[probe.reqKey] = matchId
+                        newlyMatched++
+                    } else {
+                        aiCloudMatchCache[probe.reqKey] = ""
+                    }
+                }
+                probes.forEachIndexed { idx, p ->
+                    if (idx !in seenIdx) aiCloudMatchCache.putIfAbsent(p.reqKey, "")
+                }
+                newlyMatched
+            }.getOrDefault(0)
         }
     }
 }

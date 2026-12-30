@@ -197,6 +197,9 @@ object GlobalMusicClient {
     private val artNetExecutor = java.util.concurrent.Executors.newFixedThreadPool(3) { r ->
         Thread(r, "discover-art-net").apply { isDaemon = true }
     }
+    private val portraitFetchExecutor = java.util.concurrent.Executors.newFixedThreadPool(8) { r ->
+        Thread(r, "discover-portrait-net").apply { isDaemon = true }
+    }
     // Cached daemon pool for ALL Discover catalog/search/soundtrack network calls
     // (never permanently wedges if Dispatchers.IO or OS TCP sockets stall on mobile data!)
     private val personNetExecutor = java.util.concurrent.Executors.newCachedThreadPool { r ->
@@ -350,43 +353,64 @@ object GlobalMusicClient {
 
     suspend fun loadActorPortraits(context: Context): List<GlobalPersonCollection> {
         cachedActors?.takeIf { it.isNotEmpty() }?.let { return it }
-        val loaded = runOnPool(artNetExecutor, 18_000L, CURATED_ACTORS) {
-            CURATED_ACTORS.map { actor ->
-                val file = runCatching {
-                    SmartMetadataScanner.fetchDirectorPortraitCached(context, actor.wikipediaTitle ?: actor.name)
+        val loaded = runOnPool(personNetExecutor, 15_000L, CURATED_ACTORS) {
+            val futs = CURATED_ACTORS.map { actor ->
+                runCatching {
+                    portraitFetchExecutor.submit<GlobalPersonCollection> {
+                        val file = runCatching {
+                            SmartMetadataScanner.fetchDirectorPortraitCached(context, actor.wikipediaTitle ?: actor.name)
+                        }.getOrNull()
+                        actor.copy(portraitPath = file?.absolutePath)
+                    }
                 }.getOrNull()
-                actor.copy(portraitPath = file?.absolutePath)
+            }
+            CURATED_ACTORS.zip(futs).map { (actor, f) ->
+                f?.let { runCatching { it.get(12, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull() } ?: actor
             }
         }
-        if (loaded.any { it.portraitPath != null }) cachedActors = loaded
+        if (loaded.count { it.portraitPath != null } >= (CURATED_ACTORS.size / 2).coerceAtLeast(1)) cachedActors = loaded
         return loaded
     }
 
     suspend fun loadActressPortraits(context: Context): List<GlobalPersonCollection> {
         cachedActresses?.takeIf { it.isNotEmpty() }?.let { return it }
-        val loaded = runOnPool(artNetExecutor, 18_000L, CURATED_ACTRESSES) {
-            CURATED_ACTRESSES.map { actress ->
-                val file = runCatching {
-                    SmartMetadataScanner.fetchDirectorPortraitCached(context, actress.wikipediaTitle ?: actress.name)
+        val loaded = runOnPool(personNetExecutor, 15_000L, CURATED_ACTRESSES) {
+            val futs = CURATED_ACTRESSES.map { actress ->
+                runCatching {
+                    portraitFetchExecutor.submit<GlobalPersonCollection> {
+                        val file = runCatching {
+                            SmartMetadataScanner.fetchDirectorPortraitCached(context, actress.wikipediaTitle ?: actress.name)
+                        }.getOrNull()
+                        actress.copy(portraitPath = file?.absolutePath)
+                    }
                 }.getOrNull()
-                actress.copy(portraitPath = file?.absolutePath)
+            }
+            CURATED_ACTRESSES.zip(futs).map { (actress, f) ->
+                f?.let { runCatching { it.get(12, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull() } ?: actress
             }
         }
-        if (loaded.any { it.portraitPath != null }) cachedActresses = loaded
+        if (loaded.count { it.portraitPath != null } >= (CURATED_ACTRESSES.size / 2).coerceAtLeast(1)) cachedActresses = loaded
         return loaded
     }
 
     suspend fun loadDirectorPortraits(context: Context): List<CuratedMusicDirector> {
         cachedDirectors?.takeIf { it.isNotEmpty() }?.let { return it }
-        val loaded = runOnPool(artNetExecutor, 18_000L, CURATED_DIRECTORS) {
-            CURATED_DIRECTORS.map { dir ->
-                val file = runCatching {
-                    SmartMetadataScanner.fetchDirectorPortraitCached(context, dir.name)
+        val loaded = runOnPool(personNetExecutor, 15_000L, CURATED_DIRECTORS) {
+            val futs = CURATED_DIRECTORS.map { dir ->
+                runCatching {
+                    portraitFetchExecutor.submit<CuratedMusicDirector> {
+                        val file = runCatching {
+                            SmartMetadataScanner.fetchDirectorPortraitCached(context, dir.name)
+                        }.getOrNull()
+                        dir.copy(portraitPath = file?.absolutePath)
+                    }
                 }.getOrNull()
-                dir.copy(portraitPath = file?.absolutePath)
+            }
+            CURATED_DIRECTORS.zip(futs).map { (dir, f) ->
+                f?.let { runCatching { it.get(12, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull() } ?: dir
             }
         }
-        if (loaded.any { it.portraitPath != null }) cachedDirectors = loaded
+        if (loaded.count { it.portraitPath != null } >= (CURATED_DIRECTORS.size / 2).coerceAtLeast(1)) cachedDirectors = loaded
         return loaded
     }
 
