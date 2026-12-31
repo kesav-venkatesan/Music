@@ -350,6 +350,7 @@ object GlobalMusicClient {
     )
 
     private val liveGeminiModelsCache = java.util.concurrent.ConcurrentHashMap<String, List<String>>()
+    private val wikiMovieMetaCache = java.util.concurrent.ConcurrentHashMap<String, WikiMovieMeta>()
 
     private suspend fun <T> runOnPool(
         executor: java.util.concurrent.ExecutorService,
@@ -2148,7 +2149,10 @@ Query: $query"""
         fallbackAlbum to songHits
     }
 
-    private fun fetchWikipediaMovieMeta(movie: PersonMovie): WikiMovieMeta = runCatching {
+    private fun fetchWikipediaMovieMeta(movie: PersonMovie): WikiMovieMeta {
+        val cacheKey = "${southIndianPhoneticKey(movie.title)}|${movie.language.lowercase()}|${movie.year ?: 0}"
+        wikiMovieMetaCache[cacheKey]?.let { return it }
+        val result = runCatching {
         val candidates = listOfNotNull(
             movie.year?.let { "${movie.title} ($it film)" },
             movie.language.takeIf { it.isNotBlank() }?.let { "${movie.title} ($it film)" },
@@ -2156,26 +2160,24 @@ Query: $query"""
             "${movie.title} (soundtrack)",
             movie.title
         ).distinct()
-        val titlesParam = candidates.joinToString("|")
-        val url = "https://en.wikipedia.org/w/api.php?action=query&titles=${enc(titlesParam)}&redirects=1&prop=revisions&rvprop=content&rvslots=main&format=json"
-        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 3500; readTimeout = 4500
-            setRequestProperty("User-Agent", WIKI_UA)
+
+        fun queryWikiPages(pageTitles: List<String>): JSONObject? {
+            if (pageTitles.isEmpty()) return null
+            val url = "https://en.wikipedia.org/w/api.php?action=query&titles=${enc(pageTitles.joinToString("|"))}&redirects=1&prop=revisions&rvprop=content&rvslots=main&format=json"
+            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 4000; readTimeout = 5000
+                setRequestProperty("User-Agent", WIKI_UA)
+            }
+            if (conn.responseCode !in 200..299) { conn.disconnect(); return null }
+            val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            conn.disconnect()
+            return JSONObject(body).optJSONObject("query")?.optJSONObject("pages")
         }
-        if (conn.responseCode !in 200..299) {
-            conn.disconnect(); return@runCatching WikiMovieMeta(null, emptyList())
-        }
-        val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-        conn.disconnect()
-        val pagesObj = JSONObject(body).optJSONObject("query")?.optJSONObject("pages")
-            ?: return@runCatching WikiMovieMeta(null, emptyList())
 
         val musicRegex = Regex("""^\|\s*music\s*=\s*(.+)$""", setOf(RegexOption.MULTILINE, RegexOption.IGNORE_CASE))
         val langRegex = Regex("""^\|\s*language\s*=\s*(.+)$""", setOf(RegexOption.MULTILINE, RegexOption.IGNORE_CASE))
         val filmDateYearRegex = Regex("""\{\{\s*film\s+date\s*\|(?:\s*df\s*=\s*[a-z]+\s*\|)?\s*(\d{4})""", RegexOption.IGNORE_CASE)
         val releasedYearRegex = Regex("""^\|\s*released\s*=.*?(\b(?:19|20)\d{2}\b)""", setOf(RegexOption.MULTILINE, RegexOption.IGNORE_CASE))
-        // Strip <ref>...</ref> before matching track titles, and REQUIRE title\d+ (at least 1 digit)
-        // so citation `|title=Minsara Kanna` never leaks into the tracklist!
         val refStripRegex = Regex("""<ref[^>]*>.*?</ref>|<ref[^/]*/>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
         val wikilinkRegex = Regex("""\[\[(?:[^|\]]+\|)?([^\]]+)\]\]""")
         val durRegex = Regex("""\b(\d{1,2}):(\d{2})\b""")
@@ -2188,6 +2190,7 @@ Query: $query"""
             .replace(Regex("""<br\s*/?>""", RegexOption.IGNORE_CASE), ", ")
             .replace(Regex("""<[^>]+>"""), "")
             .replace(Regex("""''+"""), "")
+            .replace("\"", "")
             .replace(Regex("""\s+"""), " ")
             .trim(' ', '"', '\'', ',', ';')
 
@@ -2199,119 +2202,201 @@ Query: $query"""
         }
 
         data class ParsedWikiPage(val score: Int, val meta: WikiMovieMeta)
-        val parsed = mutableListOf<ParsedWikiPage>()
-        for (k in pagesObj.keys()) {
-            val pObj = pagesObj.optJSONObject(k) ?: continue
-            val pTitle = pObj.optString("title").lowercase()
-            val wt = pObj.optJSONArray("revisions")?.optJSONObject(0)
-                ?.optJSONObject("slots")?.optJSONObject("main")?.optString("*").orEmpty()
-            if (wt.length < 150) continue
-            val rawLang = langRegex.find(wt)?.groupValues?.getOrNull(1).orEmpty().lowercase()
-            val detectedLang = detectCanonicalLang(rawLang).ifBlank {
-                detectCanonicalLang(wt.take(1000))
-            }.takeIf { it.isNotBlank() }
-            val wikiYear = filmDateYearRegex.find(wt)?.groupValues?.getOrNull(1)?.toIntOrNull()?.takeIf { it in 1940..2030 }
-                ?: releasedYearRegex.find(wt)?.groupValues?.getOrNull(1)?.toIntOrNull()?.takeIf { it in 1940..2030 }
-            val leadLow = wt.take(1200).lowercase()
-            var sc = 0
-            if (movie.language.isNotBlank()) {
-                val ml = movie.language.lowercase()
-                if (rawLang.contains(ml) || leadLow.contains("$ml-language") || leadLow.contains("$ml film")) sc += 40
-                else if (rawLang.isNotBlank() && detectCanonicalLang(rawLang).isNotBlank()) sc -= 50
-            }
-            if (movie.year != null && (pTitle.contains("(${movie.year}") || wikiYear == movie.year || leadLow.contains("${movie.year}"))) sc += 25
-            if (pTitle.contains("soundtrack")) sc += 15
-            if (wt.contains("Infobox film", ignoreCase = true) || wt.contains("Infobox album", ignoreCase = true)) sc += 10
-
-            val rawMusic = musicRegex.find(wt)?.groupValues?.getOrNull(1).orEmpty()
-                .replace(refStripRegex, "")
-                .replace(Regex("""<br\s*/?>.*$""", RegexOption.IGNORE_CASE), "")
-                .replace(wikilinkRegex, "$1")
-                .replace(Regex("""\([^)]*\)"""), "")
-                .replace(Regex("""[{}']"""), "")
-                .trim()
-            val composer = rawMusic.takeIf { it.length in 3..45 }
-
-            // Check == Music == too (used on Pokkiri and many Tamil/Telugu Wikipedia pages!)
-            val sectionHeadings = listOf(
-                "==Track listing==", "== Track listing ==",
-                "==Soundtrack==", "== Soundtrack ==",
-                "==Music==", "== Music =="
-            )
-            val startIdx = sectionHeadings
-                .mapNotNull { h -> wt.indexOf(h, ignoreCase = true).takeIf { it >= 0 } }
-                .minOrNull() ?: if (pTitle.contains("soundtrack")) 0 else -1
-            val rawSection = if (startIdx >= 0) wt.substring(startIdx, minOf(wt.length, startIdx + 5500)) else ""
-            val appleAlbumId = appleAlbumUrlRegex.find(rawSection)?.groupValues?.getOrNull(1)?.toLongOrNull()
-                ?: appleAlbumUrlRegex.find(wt)?.groupValues?.getOrNull(1)?.toLongOrNull()
-            val cleanSection = rawSection.replace(refStripRegex, "")
-
-            val entries = mutableListOf<WikiTrackEntry>()
-            // 1) Parse {{Track listing}} template rows (titleN / extraN / lyricsN / lengthN)
-            val tplTitleRegex = Regex("""^\|\s*title(\d+)\s*=\s*(.+)$""", setOf(RegexOption.MULTILINE, RegexOption.IGNORE_CASE))
-            val tplMap = linkedMapOf<Int, String>()
-            for (m in tplTitleRegex.findAll(cleanSection)) {
-                val n = m.groupValues[1].toIntOrNull() ?: continue
-                val t = cleanWikiCell(m.groupValues[2])
-                if (t.length in 2..60 && !t.contains("=")) tplMap[n] = t
-            }
-            if (tplMap.isNotEmpty()) {
-                for ((n, t) in tplMap) {
-                    val singers = Regex("""^\|\s*(?:extra|note)$n\s*=\s*(.+)$""", setOf(RegexOption.MULTILINE, RegexOption.IGNORE_CASE))
-                        .find(cleanSection)?.groupValues?.getOrNull(1)?.let(::cleanWikiCell).orEmpty()
-                    val lyricist = Regex("""^\|\s*lyrics$n\s*=\s*(.+)$""", setOf(RegexOption.MULTILINE, RegexOption.IGNORE_CASE))
-                        .find(cleanSection)?.groupValues?.getOrNull(1)?.let(::cleanWikiCell).orEmpty()
-                    val dur = Regex("""^\|\s*length$n\s*=\s*(.+)$""", setOf(RegexOption.MULTILINE, RegexOption.IGNORE_CASE))
-                        .find(cleanSection)?.groupValues?.getOrNull(1)?.let(::parseDurSec)
-                    entries.add(WikiTrackEntry(t, singers, lyricist, dur))
+        fun parsePagesObject(pagesObj: JSONObject): ParsedWikiPage? {
+            val parsed = mutableListOf<ParsedWikiPage>()
+            for (k in pagesObj.keys()) {
+                val pObj = pagesObj.optJSONObject(k) ?: continue
+                val pTitle = pObj.optString("title").lowercase()
+                val pBaseTitle = pTitle.replace(Regex("""\s*\([^)]*\)\s*$"""), "").trim()
+                val targetPhon = southIndianPhoneticKey(movie.title)
+                val pagePhon = southIndianPhoneticKey(pBaseTitle)
+                // Reject unrelated search hits like "Gilli Bambaram Goli", "Yuvan Shankar Raja discography", "Kalasipalya"!
+                if (pTitle.contains("discography") || pTitle.contains("filmography") || pTitle.startsWith("list of ")) continue
+                val titleSim = if (targetPhon.length >= 3 && pagePhon.length >= 3) {
+                    MassifyCatalogIndex.diceSimilarity(targetPhon, pagePhon)
+                } else 0.0
+                val titleMatchesMovie = pagePhon == targetPhon ||
+                    (targetPhon.length >= 5 && pagePhon.length >= 5 && smallEditDistance(pagePhon, targetPhon, 2)) ||
+                    titleSim >= 0.72
+                if (!titleMatchesMovie) continue
+                val wt = pObj.optJSONArray("revisions")?.optJSONObject(0)
+                    ?.optJSONObject("slots")?.optJSONObject("main")?.optString("*").orEmpty()
+                if (wt.length < 150) continue
+                val rawLang = langRegex.find(wt)?.groupValues?.getOrNull(1).orEmpty().lowercase()
+                val detectedLang = detectCanonicalLang(rawLang).ifBlank {
+                    detectCanonicalLang(wt.take(1000))
+                }.takeIf { it.isNotBlank() }
+                val wikiYear = filmDateYearRegex.find(wt)?.groupValues?.getOrNull(1)?.toIntOrNull()?.takeIf { it in 1940..2030 }
+                    ?: releasedYearRegex.find(wt)?.groupValues?.getOrNull(1)?.toIntOrNull()?.takeIf { it in 1940..2030 }
+                val leadLow = wt.take(1200).lowercase()
+                var sc = (titleSim * 30).toInt()
+                if (pagePhon == targetPhon) sc += 25
+                if (movie.language.isNotBlank()) {
+                    val ml = movie.language.lowercase()
+                    if (rawLang.contains(ml) || leadLow.contains("$ml-language") || leadLow.contains("$ml film")) sc += 40
+                    else if (rawLang.isNotBlank() && detectCanonicalLang(rawLang).isNotBlank()) sc -= 50
                 }
-            }
-            // 2) Parse wikitable rows (e.g. Pokkiri: `| "Nee Mutham Ondru" || Ranjith, [[Swetha Mohan]] || 4:52 || Pa. Vijay`)
-            if (entries.isEmpty() && cleanSection.contains("{|")) {
-                val rowBlocks = cleanSection.substringAfter("{|").substringBefore("|}").split(Regex("""\n\|-[^\n]*"""))
-                for (rb in rowBlocks) {
-                    val flat = rb.replace('\n', ' ').trim()
-                    if (!flat.contains("|") || flat.startsWith("!")) continue
-                    val cells = flat.split("||").flatMap { c ->
-                        c.split(Regex("""\s+(?=\|\s*["'])"""))
-                    }.map { it.trim().removePrefix("|").trim() }.filter { it.isNotBlank() }
-                    if (cells.size < 2) continue
-                    val rawTitleCell = cells.firstOrNull { c ->
-                        c.startsWith("\"") || c.startsWith("'") || Regex("""^\d+\.?$""").matches(cells.first()).not()
-                    } ?: continue
-                    val titleIdx = cells.indexOf(rawTitleCell)
-                    val cleanTitle = cleanWikiCell(rawTitleCell)
-                    if (cleanTitle.length !in 2..60 || cleanTitle.equals("song", true) || cleanTitle.equals("title", true)) continue
-                    val tailCells = cells.drop(titleIdx + 1)
-                    val durSec = tailCells.firstNotNullOfOrNull { parseDurSec(it) }
-                    val durIdx = tailCells.indexOfFirst { parseDurSec(it) != null }
-                    val singers = tailCells.getOrNull(0)?.takeIf { durIdx != 0 }?.let(::cleanWikiCell).orEmpty()
-                    val lyricist = when {
-                        durIdx >= 1 -> tailCells.getOrNull(durIdx + 1)?.let(::cleanWikiCell).orEmpty()
-                        tailCells.size >= 2 -> tailCells.getOrNull(1)?.let(::cleanWikiCell).orEmpty()
-                        else -> ""
+                if (movie.year != null && (pTitle.contains("(${movie.year}") || wikiYear == movie.year || leadLow.contains("${movie.year}"))) sc += 25
+                if (pTitle.contains("soundtrack")) sc += 15
+                if (wt.contains("Infobox film", ignoreCase = true) || wt.contains("Infobox album", ignoreCase = true)) sc += 10
+
+                val rawMusic = musicRegex.find(wt)?.groupValues?.getOrNull(1).orEmpty()
+                    .replace(refStripRegex, "")
+                    .replace(Regex("""<br\s*/?>.*$""", RegexOption.IGNORE_CASE), "")
+                    .replace(wikilinkRegex, "$1")
+                    .replace(Regex("""\([^)]*\)"""), "")
+                    .replace(Regex("""[{}']"""), "")
+                    .trim()
+                val composer = rawMusic.takeIf { it.length in 3..45 }
+
+                val sectionHeadings = listOf(
+                    "==Track listing==", "== Track listing ==",
+                    "==Soundtrack==", "== Soundtrack ==",
+                    "==Music==", "== Music =="
+                )
+                val startIdx = sectionHeadings
+                    .mapNotNull { h -> wt.indexOf(h, ignoreCase = true).takeIf { it >= 0 } }
+                    .minOrNull() ?: if (pTitle.contains("soundtrack")) 0 else -1
+                val rawSection = if (startIdx >= 0) {
+                    val afterHeading = wt.indexOf('\n', startIdx).takeIf { it >= 0 } ?: startIdx
+                    val nextL2 = Regex("""\n==[^=].*?==""").find(wt, afterHeading + 1)?.range?.first
+                    val endIdx = minOf(wt.length, nextL2 ?: (startIdx + 12_000), startIdx + 12_000)
+                    wt.substring(startIdx, endIdx)
+                } else ""
+                val appleAlbumId = appleAlbumUrlRegex.find(rawSection)?.groupValues?.getOrNull(1)?.toLongOrNull()
+                    ?: appleAlbumUrlRegex.find(wt)?.groupValues?.getOrNull(1)?.toLongOrNull()
+                val cleanSection = rawSection.replace(refStripRegex, "")
+
+                val entries = mutableListOf<WikiTrackEntry>()
+                // 1) Parse {{Track listing}} template blocks SEPARATELY so dubbed blocks (e.g. Telugu in Imaikkaa Nodigal!)
+                //    NEVER overwrite original Tamil track1..trackN!
+                val tplSplitRegex = Regex("""\{\{\s*track\s+listing\b""", RegexOption.IGNORE_CASE)
+                val tplStarts = tplSplitRegex.findAll(cleanSection).map { it.range.first }.toList()
+                if (tplStarts.isNotEmpty()) {
+                    val targetLang = movie.language.ifBlank { detectedLang.orEmpty() }.lowercase()
+                    val blocks = tplStarts.mapIndexed { idx, bStart ->
+                        val bEnd = if (idx + 1 < tplStarts.size) tplStarts[idx + 1] else cleanSection.length
+                        val headerCtx = cleanSection.substring(maxOf(0, bStart - 160), bStart).lowercase()
+                        val blockText = cleanSection.substring(bStart, bEnd).substringBefore("\n}}")
+                        Triple(idx, headerCtx, blockText)
                     }
-                    entries.add(WikiTrackEntry(cleanTitle, singers, lyricist, durSec))
+                    val chosenBlock = if (targetLang.isNotBlank()) {
+                        blocks.firstOrNull { (_, ctx, txt) ->
+                            ctx.contains(targetLang) || txt.take(300).lowercase().contains(targetLang)
+                        } ?: blocks.firstOrNull { (_, ctx, _) ->
+                            val otherDubs = listOf("telugu", "hindi", "malayalam", "kannada", "tamil").filter { it != targetLang }
+                            otherDubs.none { ctx.contains(it) }
+                        } ?: blocks.first()
+                    } else blocks.first()
+                    val blk = chosenBlock.third
+                    val tplTitleRegex = Regex("""^\|\s*title(\d+)\s*=\s*(.+)$""", setOf(RegexOption.MULTILINE, RegexOption.IGNORE_CASE))
+                    val tplMap = linkedMapOf<Int, String>()
+                    for (m in tplTitleRegex.findAll(blk)) {
+                        val n = m.groupValues[1].toIntOrNull() ?: continue
+                        val t = cleanWikiCell(m.groupValues[2])
+                        if (t.length in 2..60 && !t.contains("=")) tplMap.putIfAbsent(n, t)
+                    }
+                    for ((n, rawT) in tplMap) {
+                        val note = Regex("""^\|\s*note$n\s*=\s*(.+)$""", setOf(RegexOption.MULTILINE, RegexOption.IGNORE_CASE))
+                            .find(blk)?.groupValues?.getOrNull(1)?.let(::cleanWikiCell).orEmpty()
+                        val t = if (note.contains("remix", true) && !rawT.contains("remix", true)) "$rawT (Remix)" else rawT
+                        val singers = Regex("""^\|\s*extra$n\s*=\s*(.+)$""", setOf(RegexOption.MULTILINE, RegexOption.IGNORE_CASE))
+                            .find(blk)?.groupValues?.getOrNull(1)?.let(::cleanWikiCell).orEmpty()
+                        val lyricist = Regex("""^\|\s*lyrics$n\s*=\s*(.+)$""", setOf(RegexOption.MULTILINE, RegexOption.IGNORE_CASE))
+                            .find(blk)?.groupValues?.getOrNull(1)?.let(::cleanWikiCell).orEmpty()
+                        val dur = Regex("""^\|\s*length$n\s*=\s*(.+)$""", setOf(RegexOption.MULTILINE, RegexOption.IGNORE_CASE))
+                            .find(blk)?.groupValues?.getOrNull(1)?.let(::parseDurSec)
+                        entries.add(WikiTrackEntry(t, singers, lyricist, dur))
+                    }
+                }
+                // 2) Parse wikitable rows (e.g. Pokkiri: `| "Nee Mutham Ondru" || Ranjith, [[Swetha Mohan]] || 4:52 || Pa. Vijay`)
+                if (entries.isEmpty() && cleanSection.contains("{|")) {
+                    val rowBlocks = cleanSection.substringAfter("{|").substringBefore("|}").split(Regex("""\n\|-[^\n]*"""))
+                    for (rb in rowBlocks) {
+                        val flat = rb.replace('\n', ' ').trim()
+                        if (!flat.contains("|") || flat.startsWith("!")) continue
+                        val cells = flat.split("||").flatMap { c ->
+                            c.split(Regex("""\s+(?=\|\s*["'])"""))
+                        }.map { it.trim().removePrefix("|").trim() }.filter { it.isNotBlank() }
+                        if (cells.size < 2) continue
+                        val rawTitleCell = cells.firstOrNull { c ->
+                            c.startsWith("\"") || c.startsWith("'") || Regex("""^\d+\.?$""").matches(cells.first()).not()
+                        } ?: continue
+                        val titleIdx = cells.indexOf(rawTitleCell)
+                        val cleanTitle = cleanWikiCell(rawTitleCell)
+                        if (cleanTitle.length !in 2..60 || cleanTitle.equals("song", true) || cleanTitle.equals("title", true)) continue
+                        val tailCells = cells.drop(titleIdx + 1)
+                        val durSec = tailCells.firstNotNullOfOrNull { parseDurSec(it) }
+                        val durIdx = tailCells.indexOfFirst { parseDurSec(it) != null }
+                        val singers = tailCells.getOrNull(0)?.takeIf { durIdx != 0 }?.let(::cleanWikiCell).orEmpty()
+                        val lyricist = when {
+                            durIdx >= 1 -> tailCells.getOrNull(durIdx + 1)?.let(::cleanWikiCell).orEmpty()
+                            tailCells.size >= 2 -> tailCells.getOrNull(1)?.let(::cleanWikiCell).orEmpty()
+                            else -> ""
+                        }
+                        entries.add(WikiTrackEntry(cleanTitle, singers, lyricist, durSec))
+                    }
+                }
+
+                val titles = if (entries.isNotEmpty()) {
+                    entries.map { it.title }.distinct().take(16)
+                } else if (cleanSection.isNotBlank()) {
+                    titleRegex.findAll(cleanSection)
+                        .map { m -> cleanWikiCell(m.groupValues[1].ifBlank { m.groupValues[2] }) }
+                        .filter { it.length in 3..45 && !it.contains("=", true) && !it.equals("title", true) && !it.equals("lyrics", true) && !it.equals("singers", true) && !it.equals("length", true) }
+                        .distinct()
+                        .take(12)
+                        .toList()
+                } else emptyList()
+
+                if (composer != null || titles.isNotEmpty() || appleAlbumId != null) {
+                    val hasTracksBonus = if (entries.isNotEmpty()) 20 else if (titles.isNotEmpty()) 10 else 0
+                    parsed.add(ParsedWikiPage(sc + hasTracksBonus, WikiMovieMeta(composer, titles, appleAlbumId, wikiYear, detectedLang, entries)))
                 }
             }
+            return parsed.maxByOrNull { it.score }
+        }
 
-            val titles = if (entries.isNotEmpty()) {
-                entries.map { it.title }.distinct().take(16)
-            } else if (cleanSection.isNotBlank()) {
-                titleRegex.findAll(cleanSection)
-                    .map { m -> cleanWikiCell(m.groupValues[1].ifBlank { m.groupValues[2] }) }
-                    .filter { it.length in 3..45 && !it.contains("=", true) && !it.equals("title", true) && !it.equals("lyrics", true) && !it.equals("singers", true) && !it.equals("length", true) }
-                    .distinct()
-                    .take(12)
-                    .toList()
-            } else emptyList()
-
-            if (composer != null || titles.isNotEmpty() || appleAlbumId != null) {
-                parsed.add(ParsedWikiPage(sc, WikiMovieMeta(composer, titles, appleAlbumId, wikiYear, detectedLang, entries)))
+        val directBest = queryWikiPages(candidates)?.let(::parsePagesObject)
+        val directLangOk = directBest != null && (
+            movie.language.isBlank() ||
+                directBest.meta.language.isNullOrBlank() ||
+                directBest.meta.language.equals(movie.language, ignoreCase = true)
+            )
+        if (directBest != null && directLangOk && directBest.score >= 20 && directBest.meta.trackEntries.isNotEmpty()) {
+            return@runCatching directBest.meta
+        }
+        // Fallback: Wikipedia search handles spelling differences (e.g. Gilli -> Ghilli, Villi -> Villu, Badhri -> Badri!)
+        // AND avoids returning a wrong-language remake whose title matched literally (e.g. Kannada Gilli 2009)!
+        val sq = listOf(movie.title, movie.language.ifBlank { "film" }, "soundtrack").joinToString(" ")
+        val searchUrl = "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${enc(sq)}&srlimit=5&format=json"
+        val searchJson = wikiHttpGetJson(searchUrl) ?: run {
+            Thread.sleep(300L)
+            wikiHttpGetJson(searchUrl)
+        }
+        val hits = searchJson?.optJSONObject("query")?.optJSONArray("search")
+        val searchTitles = buildList {
+            if (hits != null) {
+                for (i in 0 until hits.length()) {
+                    val t = hits.optJSONObject(i)?.optString("title")?.trim().orEmpty()
+                    if (t.isNotBlank() && t !in candidates) add(t)
+                }
             }
         }
-        parsed.maxByOrNull { it.score }?.meta ?: WikiMovieMeta(null, emptyList(), null)
+        val searchBest = queryWikiPages(searchTitles)?.let(::parsePagesObject)
+        val allCandidates = listOfNotNull(directBest, searchBest)
+        val langMatched = if (movie.language.isNotBlank()) {
+            allCandidates.filter {
+                it.meta.language.isNullOrBlank() || it.meta.language.equals(movie.language, ignoreCase = true)
+            }
+        } else allCandidates
+        langMatched.maxByOrNull { it.score }?.meta ?: WikiMovieMeta(null, emptyList(), null)
     }.getOrDefault(WikiMovieMeta(null, emptyList(), null))
+        if (result.composer != null || result.trackEntries.isNotEmpty() || result.trackTitles.isNotEmpty() || result.appleAlbumId != null) {
+            wikiMovieMetaCache[cacheKey] = result
+        }
+        return result
+    }
 
     private fun stripFromMovieSuffix(raw: String, album: String): String {
         var t = raw.replace(Regex("""[\(\[\{]\s*from\s+[^\)\]\}]*[\)\]\}]""", RegexOption.IGNORE_CASE), " ")
@@ -2329,6 +2414,50 @@ Query: $query"""
      * Handles lyric-line / alternate Apple Music titles (e.g. inside "Pokkiri" resolving to the
      * official soundtrack title + full verified metadata).
      */
+    private fun fetchLiveGeminiModelsDirect(apiKey: String): List<String> = runCatching {
+        val url = "https://generativelanguage.googleapis.com/v1beta/models?key=${enc(apiKey.trim())}"
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 4000
+            readTimeout = 5000
+        }
+        if (conn.responseCode !in 200..299) {
+            conn.disconnect(); return@runCatching emptyList()
+        }
+        val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+        conn.disconnect()
+        val arr = JSONObject(body).optJSONArray("models") ?: return@runCatching emptyList()
+        buildList {
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val methods = obj.optJSONArray("supportedGenerationMethods") ?: continue
+                var supportsGen = false
+                for (m in 0 until methods.length()) {
+                    if (methods.optString(m) == "generateContent") {
+                        supportsGen = true; break
+                    }
+                }
+                if (!supportsGen) continue
+                val name = obj.optString("name", "").removePrefix("models/").trim()
+                val low = name.lowercase()
+                if (low.startsWith("gemini-") &&
+                    low.contains("flash") &&
+                    !low.contains("embedding") &&
+                    !low.contains("tts") &&
+                    !low.contains("image") &&
+                    !low.contains("audio") &&
+                    !low.contains("robotics") &&
+                    !low.contains("veo") &&
+                    !low.contains("lite-preview")
+                ) add(name)
+            }
+        }.distinct()
+            .sortedWith(
+                compareByDescending<String> { it.contains("2.5") || it.contains("2.0") }
+                    .thenByDescending { it == "gemini-flash-latest" }
+                    .thenBy { it.length }
+            )
+    }.getOrDefault(emptyList())
+
     suspend fun verifyAndCorrectTrackWithAi(
         track: GlobalTrack,
         userQuery: String,
@@ -2336,7 +2465,7 @@ Query: $query"""
         selectedGeminiModel: String = SmartMetadataScanner.MODEL_AUTO
     ): VerifiedTrackResult = runOnPool(
         executor = personNetExecutor,
-        timeoutMs = 14_000L,
+        timeoutMs = 20_000L,
         fallback = VerifiedTrackResult(
             correctedTrack = track,
             language = null,
@@ -2348,27 +2477,38 @@ Query: $query"""
     ) {
         val cleanAlbum = SmartMetadataScanner.cleanMovieName(track.album).ifBlank { track.album.trim() }
         val cleanInputTitle = stripFromMovieSuffix(track.title, cleanAlbum).ifBlank { track.title.trim() }
+        val inputLang = detectCanonicalLang("${track.genre} ${track.album}").ifBlank { "" }
         val wikiMeta = if (cleanAlbum.length >= 2) {
-            fetchWikipediaMovieMeta(PersonMovie(cleanAlbum, track.year, ""))
+            fetchWikipediaMovieMeta(PersonMovie(cleanAlbum, track.year, inputLang))
         } else WikiMovieMeta(null, emptyList(), null)
 
-        // Score Wikipedia tracklist entries by singers + lyricist + duration + title/phonetic match!
-        // (e.g. Pokkiri: "Tamil Tamil From Pokkiri" with Ranjith, Shweta Mohan, Pa. Vijay -> "Nee Mutham Ondru"!)
+        // Check Remix on RAW title BEFORE stripping "(Remix / From ...)"!
+        val wantsRemix = track.title.contains("remix", true) || userQuery.contains("remix", true)
+        val inputTitleNoRemix = cleanInputTitle.replace(Regex("""\s*\([^)]*remix[^)]*\)""", RegexOption.IGNORE_CASE), "").trim()
+
         val artistTokens = track.artist.lowercase()
             .split(Regex("""[,&/;·]"""))
             .map { southIndianPhoneticKey(it) }
             .filter { it.length >= 3 && !it.contains("various") }
-        val queryPhon = southIndianPhoneticKey(userQuery.ifBlank { cleanInputTitle })
-        val titlePhon = southIndianPhoneticKey(cleanInputTitle)
+        val queryPhon = southIndianPhoneticKey(userQuery.ifBlank { inputTitleNoRemix })
+        val titlePhon = southIndianPhoneticKey(inputTitleNoRemix)
+        val titleWords = inputTitleNoRemix.lowercase().split(Regex("""\s+""")).map { southIndianPhoneticKey(it) }.filter { it.length >= 3 }
         val inputDurSec = (track.durationMs / 1000L).toInt().takeIf { it in 30..1200 }
-        val wantsRemix = cleanInputTitle.contains("remix", true) || userQuery.contains("remix", true)
 
         fun scoreWikiEntry(e: WikiTrackEntry): Int {
             var sc = 0
-            val wk = southIndianPhoneticKey(e.title)
-            if (wk.length >= 4 && (wk == titlePhon || wk == queryPhon)) sc += 35
-            else if (wk.length >= 4 && (wk.contains(titlePhon) || (titlePhon.length >= 4 && titlePhon.contains(wk)))) sc += 25
-            else if (wk.length >= 6 && titlePhon.length >= 6 && smallEditDistance(wk, titlePhon, 2)) sc += 22
+            val rawEntryNoRemix = e.title.replace(Regex("""\s*\([^)]*remix[^)]*\)""", RegexOption.IGNORE_CASE), "").trim()
+            val wk = southIndianPhoneticKey(rawEntryNoRemix)
+            val entryWords = rawEntryNoRemix.lowercase().split(Regex("""\s+""")).map { southIndianPhoneticKey(it) }.filter { it.length >= 3 }
+            val dice = MassifyCatalogIndex.diceSimilarity(wk, titlePhon)
+
+            if (wk.length >= 3 && (wk == titlePhon || wk == queryPhon)) sc += 50
+            else if (wk.length >= 4 && titlePhon.length >= 4 && (wk.contains(titlePhon) || titlePhon.contains(wk))) sc += 32
+            else if (wk.length >= 6 && titlePhon.length >= 6 && smallEditDistance(wk, titlePhon, 2)) sc += 30
+            else if (dice >= 0.55) sc += (dice * 35).toInt()
+
+            val wordHits = titleWords.count { tw -> entryWords.any { ew -> ew == tw || (minOf(ew.length, tw.length) >= 4 && (ew.contains(tw) || tw.contains(ew))) } }
+            sc += wordHits * 10
 
             val entrySingerPhon = southIndianPhoneticKey(e.singers)
             val entryLyricPhon = southIndianPhoneticKey(e.lyricist)
@@ -2377,12 +2517,18 @@ Query: $query"""
                 tok.length >= 4 && (entrySingerPhon.contains(tok) || entryLyricPhon.contains(tok) || entryAllPeople.contains(tok))
             }
             sc += matchedPeople * 22
+
+            val isRemixRow = e.title.contains("remix", true)
+            val durExact = e.durationSec != null && inputDurSec != null && kotlin.math.abs(e.durationSec - inputDurSec) <= 6
             if (e.durationSec != null && inputDurSec != null) {
                 val diff = kotlin.math.abs(e.durationSec - inputDurSec)
-                if (diff <= 10) sc += 22 else if (diff <= 25) sc += 10
+                if (diff <= 6) sc += 32
+                else if (diff <= 14) sc += 18
+                else if (diff <= 25) sc += 8
             }
-            val isRemixRow = e.title.contains("remix", true)
-            if (isRemixRow && !wantsRemix) sc -= 12
+            if (isRemixRow && wantsRemix) sc += 28
+            else if (isRemixRow && !wantsRemix && !durExact) sc -= 20
+            else if (!isRemixRow && wantsRemix) sc -= 12
             return sc
         }
         val bestWikiEntry = wikiMeta.trackEntries
@@ -2391,25 +2537,22 @@ Query: $query"""
             .maxByOrNull { it.second }
             ?.first
 
-        // Fetch live enabled Gemini models for this key (cached!) so we never fail on deprecated/404 model IDs
+        // Fetch live enabled Gemini models directly (zero runBlocking / Dispatchers.IO!)
         val liveModels = if (geminiApiKey.isNotBlank()) {
             val kHash = geminiApiKey.trim().hashCode().toString()
-            liveGeminiModelsCache[kHash] ?: kotlinx.coroutines.runBlocking {
-                SmartMetadataScanner.fetchLiveGeminiModels(geminiApiKey)
-            }.filter { nm ->
-                val low = nm.lowercase()
-                low.contains("flash") && !low.contains("tts") && !low.contains("image") &&
-                    !low.contains("audio") && !low.contains("robotics") && !low.contains("veo") && !low.contains("lite-preview")
-            }.sortedWith(compareByDescending<String> { it.contains("2.5") || it.contains("2.0") }.thenBy { it.length })
+            liveGeminiModelsCache[kHash] ?: fetchLiveGeminiModelsDirect(geminiApiKey)
                 .also { if (it.isNotEmpty()) liveGeminiModelsCache[kHash] = it }
         } else emptyList()
 
         val modelsToTry = buildList {
             if (selectedGeminiModel.isNotBlank() && selectedGeminiModel != SmartMetadataScanner.MODEL_AUTO) add(selectedGeminiModel)
             addAll(liveModels.take(3))
+            add("gemini-2.5-flash")
+            add("gemini-2.0-flash")
             addAll(SmartMetadataScanner.FREE_GEMINI_MODELS.take(2))
         }.distinct().take(4)
 
+        var lastAiErr: String? = null
         if (geminiApiKey.isNotBlank()) {
             val qText = userQuery.trim().ifBlank { cleanInputTitle }
             val trackListLine = when {
@@ -2457,7 +2600,9 @@ Rules:
                         setRequestProperty("Content-Type", "application/json")
                     }
                     OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(payload) }
-                    if (conn.responseCode !in 200..299) {
+                    val code = conn.responseCode
+                    if (code !in 200..299) {
+                        lastAiErr = if (code == 429) "AI quota reached" else "AI HTTP $code"
                         conn.disconnect(); return@runCatching null
                     }
                     val resp = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
@@ -2543,6 +2688,8 @@ Rules:
                 "Verified: $finalTitle${if (cleanAlbum.isNotBlank()) " · $cleanAlbum" else ""}${finalYear?.let { " ($it)" } ?: ""}"
             geminiApiKey.isBlank() ->
                 "Add a Gemini key in Settings for lyric/alternate-title matching."
+            lastAiErr != null ->
+                "$lastAiErr — could not verify automatically."
             else ->
                 "Could not verify automatically — retry or edit manually."
         }

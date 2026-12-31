@@ -853,6 +853,13 @@ object TdlibManager {
         client?.send(TdApi.DownloadFile(fileId, 32, offset, limit, false)) {}
     }
 
+    private val activeTransferPaths = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+
+    fun markTransferPathActive(path: String, active: Boolean) {
+        if (path.isBlank()) return
+        if (active) activeTransferPaths.add(path) else activeTransferPaths.remove(path)
+    }
+
     /**
      * Downloads a complete TDLib MTProto audio file (NO 20 MB limit!) into TDLib's cache
      * and returns the verified local File so it can be uploaded to the user's Telegram channel
@@ -870,21 +877,69 @@ object TdlibManager {
         if (initial != null && initial.local?.isDownloadingCompleted == true && !initial.local?.path.isNullOrBlank()) {
             val f = File(initial.local.path)
             if (f.exists() && f.length() > 1024L) {
+                activeTransferPaths.add(f.absolutePath)
                 onProgress(100)
                 return@withContext f to null
             }
         }
 
         val done = CompletableDeferred<File?>()
+        var lastBytes = initial?.local?.downloadedSize ?: 0L
+        var lastProgressAtMs = System.currentTimeMillis()
+        var stallTimedOut = false
         val collectJob = scope.launch {
             fileUpdates.collect { f ->
                 if (f.id != fileId) return@collect
                 val total = maxOf(f.expectedSize, f.size, expectedSize).coerceAtLeast(1L)
                 val got = f.local?.downloadedSize ?: 0L
+                if (got > lastBytes) {
+                    lastBytes = got
+                    lastProgressAtMs = System.currentTimeMillis()
+                }
                 onProgress(((got * 100L) / total).toInt().coerceIn(0, 99))
                 if (f.local?.isDownloadingCompleted == true && !f.local?.path.isNullOrBlank()) {
                     val file = File(f.local.path)
-                    done.complete(file.takeIf { it.exists() && it.length() > 1024L })
+                    if (file.exists() && file.length() > 1024L) {
+                        activeTransferPaths.add(file.absolutePath)
+                        done.complete(file)
+                    } else {
+                        done.complete(null)
+                    }
+                }
+            }
+        }
+        // Polling watchdog closes the race between initial getFileInfo() and fileUpdates subscription,
+        // auto-restarts dropped TDLib downloads, and fails cleanly instead of hanging for 30 minutes!
+        val pollJob = scope.launch {
+            while (!done.isCompleted) {
+                kotlinx.coroutines.delay(4_500L)
+                val info = getFileInfo(fileId) ?: continue
+                val total = maxOf(info.expectedSize, info.size, expectedSize).coerceAtLeast(1L)
+                val got = info.local?.downloadedSize ?: 0L
+                if (got > lastBytes) {
+                    lastBytes = got
+                    lastProgressAtMs = System.currentTimeMillis()
+                }
+                onProgress(((got * 100L) / total).toInt().coerceIn(0, 99))
+                if (info.local?.isDownloadingCompleted == true && !info.local?.path.isNullOrBlank()) {
+                    val file = File(info.local.path)
+                    if (file.exists() && file.length() > 1024L) {
+                        activeTransferPaths.add(file.absolutePath)
+                        done.complete(file)
+                    } else {
+                        done.complete(null)
+                    }
+                    break
+                }
+                val stalledFor = System.currentTimeMillis() - lastProgressAtMs
+                if (info.local?.isDownloadingActive != true) {
+                    // Re-kick TDLib after transient network switch/drop
+                    startTdlibDownload(fileId, offset = 0L, limit = 0L)
+                }
+                if (stalledFor > 120_000L) {
+                    stallTimedOut = true
+                    done.complete(null)
+                    break
                 }
             }
         }
@@ -894,11 +949,14 @@ object TdlibManager {
             if (result != null) {
                 onProgress(100)
                 result to null
+            } else if (stallTimedOut) {
+                null to "Bot download stalled (no data for 2 min). Check network & retry."
             } else {
                 null to "Could not finish downloading full audio from bot."
             }
         } finally {
             collectJob.cancel()
+            pollJob.cancel()
         }
     }
 
@@ -1170,8 +1228,11 @@ object TdlibManager {
                 .toMutableList()
             var total = allFiles.sumOf { it.length() }
             if (total <= maxBytes) return 0L
+            val recentCutoff = System.currentTimeMillis() - 10 * 60 * 1000L
             for (f in allFiles) {
                 if (total <= maxBytes / 2L) break
+                // Never delete an in-flight transfer file or a file just written in the last 10 minutes!
+                if (f.absolutePath in activeTransferPaths || f.lastModified() >= recentCutoff) continue
                 val len = f.length()
                 if (runCatching { f.delete() }.getOrDefault(false)) {
                     total -= len

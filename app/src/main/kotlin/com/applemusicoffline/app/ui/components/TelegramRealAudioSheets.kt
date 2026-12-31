@@ -9,11 +9,9 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.ui.graphics.Path
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -142,7 +140,7 @@ fun TelegramRealAudioQuerySheet(
     var selectedLang by remember(track.trackId) { mutableStateOf("None") }
     var isVerifyingAi by remember(track.trackId) { mutableStateOf(false) }
     var aiNote by remember(track.trackId) { mutableStateOf<String?>(null) }
-    var suppressNextAutoFill by remember(track.trackId) { mutableStateOf(false) }
+    var skipAutoFillForQuery by remember(track.trackId) { mutableStateOf<String?>(null) }
 
     val builtQuery = remember(currentTrack, includeSongName, includeYear, includeDirector, includeArtist, includeAlbum, selectedLang) {
         GlobalMusicClient.buildTelegramMessage(
@@ -157,9 +155,10 @@ fun TelegramRealAudioQuerySheet(
     }
     var editableQuery by remember(track.trackId) { mutableStateOf(builtQuery) }
     LaunchedEffect(builtQuery) {
-        if (suppressNextAutoFill) {
-            suppressNextAutoFill = false
+        if (skipAutoFillForQuery != null && builtQuery == skipAutoFillForQuery) {
+            skipAutoFillForQuery = null
         } else {
+            skipAutoFillForQuery = null
             editableQuery = builtQuery
         }
     }
@@ -213,17 +212,20 @@ fun TelegramRealAudioQuerySheet(
                 }
             }
 
-            // Editable Query Field (checkboxes auto-fill it, keyboard edits freely!)
+            // Editable Query Field + SEPARATE gray two-star button (same AutoAwesome logo as Home top-right!)
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(Color(0xFF0D0D10))
-                    .border(0.6.dp, GlassSpecular, RoundedCornerShape(14.dp))
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Box(modifier = Modifier.weight(1f)) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color(0xFF0D0D10))
+                        .border(0.6.dp, GlassSpecular, RoundedCornerShape(14.dp))
+                        .padding(horizontal = 14.dp, vertical = 12.dp)
+                ) {
                     if (editableQuery.isEmpty()) {
                         Text(
                             "Type or select fields below…",
@@ -245,14 +247,12 @@ fun TelegramRealAudioQuerySheet(
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
-                Spacer(Modifier.width(8.dp))
-                // Small sleek Gemini 4-point star logo button (replaces X, Reset & big AI pill!)
                 Box(
                     modifier = Modifier
-                        .size(34.dp)
+                        .size(44.dp)
                         .clip(CircleShape)
-                        .background(Color.White.copy(alpha = 0.08f))
-                        .border(0.6.dp, Color(0xFF9B72CB).copy(alpha = 0.5f), CircleShape)
+                        .background(Color(0xFF2C2C32))
+                        .border(0.6.dp, Color.White.copy(alpha = 0.12f), CircleShape)
                         .clickable(enabled = !isVerifyingAi) {
                             scope.launch {
                                 isVerifyingAi = true
@@ -263,11 +263,21 @@ fun TelegramRealAudioQuerySheet(
                                     geminiApiKey = geminiApiKey,
                                     selectedGeminiModel = selectedGeminiModel
                                 )
-                                suppressNextAutoFill = true
+                                val nextLang = if (res.language != null && res.language in listOf("Tamil", "Telugu", "Malayalam", "Kannada", "English")) {
+                                    res.language
+                                } else selectedLang
+                                val predictedBuilt = GlobalMusicClient.buildTelegramMessage(
+                                    track = res.correctedTrack,
+                                    includeSongName = includeSongName,
+                                    includeYear = includeYear,
+                                    includeDirector = includeDirector,
+                                    includeArtist = includeArtist,
+                                    includeAlbum = includeAlbum,
+                                    language = nextLang
+                                )
+                                skipAutoFillForQuery = if (predictedBuilt != builtQuery) predictedBuilt else null
                                 currentTrack = res.correctedTrack
-                                if (res.language != null && res.language in listOf("Tamil", "Telugu", "Malayalam", "Kannada", "English")) {
-                                    selectedLang = res.language
-                                }
+                                selectedLang = nextLang
                                 editableQuery = res.searchQuery
                                 aiNote = res.summary
                                 isVerifyingAi = false
@@ -277,12 +287,17 @@ fun TelegramRealAudioQuerySheet(
                 ) {
                     if (isVerifyingAi) {
                         CircularProgressIndicator(
-                            color = Color(0xFF9B72CB),
+                            color = Color(0xFFB0B0B8),
                             strokeWidth = 2.dp,
-                            modifier = Modifier.size(16.dp)
+                            modifier = Modifier.size(18.dp)
                         )
                     } else {
-                        GeminiSparkleMark(modifier = Modifier.size(19.dp))
+                        Icon(
+                            imageVector = Icons.Rounded.AutoAwesome,
+                            contentDescription = "Verify song details",
+                            tint = Color(0xFFB0B0B8),
+                            modifier = Modifier.size(20.dp)
+                        )
                     }
                 }
             }
@@ -396,31 +411,6 @@ fun TelegramRealAudioQuerySheet(
             }
             Spacer(Modifier.height(8.dp))
         }
-    }
-}
-
-@Composable
-fun GeminiSparkleMark(modifier: Modifier = Modifier) {
-    Canvas(modifier = modifier) {
-        val w = size.width
-        val h = size.height
-        val cx = w / 2f
-        val cy = h / 2f
-        val k = 0.16f
-        val p = Path().apply {
-            moveTo(cx, 0f)
-            quadraticTo(cx + w * k, cy - h * k, w, cy)
-            quadraticTo(cx + w * k, cy + h * k, cx, h)
-            quadraticTo(cx - w * k, cy + h * k, 0f, cy)
-            quadraticTo(cx - w * k, cy - h * k, cx, 0f)
-            close()
-        }
-        drawPath(
-            path = p,
-            brush = Brush.linearGradient(
-                colors = listOf(Color(0xFF4285F4), Color(0xFF9B72CB), Color(0xFFD96570))
-            )
-        )
     }
 }
 

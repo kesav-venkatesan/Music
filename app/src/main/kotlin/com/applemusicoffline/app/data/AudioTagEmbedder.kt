@@ -46,6 +46,8 @@ object AudioTagEmbedder {
     )
 
     private val activeWriteSongIds = java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
+    private val scratchSeq = java.util.concurrent.atomic.AtomicLong(0L)
+    private fun nextScratchToken(): String = "${System.nanoTime()}_${scratchSeq.incrementAndGet()}"
 
     /** True while [songId]'s audio file is actively being rewritten or renamed on disk. */
     fun isSavingTagsFor(songId: Long): Boolean = activeWriteSongIds.contains(songId)
@@ -114,7 +116,7 @@ object AudioTagEmbedder {
             val expectedLen = taggedTemp.length()
             if (workDir(context).usableSpace > maxOf(expectedLen * 2, 16L * 1024L * 1024L)) {
                 runCatching {
-                    val bf = File(workDir(context), "bak_${System.currentTimeMillis()}.$ext")
+                    val bf = File(workDir(context), "bak_${nextScratchToken()}.$ext")
                     val copied = context.contentResolver.openInputStream(song.uri)?.use { inp ->
                         FileOutputStream(bf).use { out -> inp.copyTo(out, 64 * 1024) }
                         true
@@ -320,7 +322,7 @@ object AudioTagEmbedder {
         if (declaredExt !in SUPPORTED_EXTS) return null
 
         // Stage the original raw bytes once into a scratch file so we can sniff magic bytes accurately!
-        val rawScratch = File(workDir(context), "raw_${System.currentTimeMillis()}.bin")
+        val rawScratch = File(workDir(context), "raw_${nextScratchToken()}.bin")
         val stagedOk = runCatching {
             openStreamForUpload(context, song, null)?.use { inp ->
                 FileOutputStream(rawScratch).use { out -> inp.copyTo(out, 64 * 1024) }
@@ -342,7 +344,7 @@ object AudioTagEmbedder {
 
         // If a previous bad run prepended a bogus ID3 header onto FLAC/M4A/OGG/WAV/AIFF/WMA, strip it cleanly first!
         val cleanInputFile = if (probe.bogusId3PrefixBytes > 0L) {
-            val stripped = File(workDir(context), "clean_${System.currentTimeMillis()}.$realExt")
+            val stripped = File(workDir(context), "clean_${nextScratchToken()}.$realExt")
             val ok = runCatching {
                 FileInputStream(rawScratch).use { inp ->
                     skipFully(inp, probe.bogusId3PrefixBytes)
@@ -358,7 +360,7 @@ object AudioTagEmbedder {
             stripped
         } else rawScratch
 
-        val outFile = File(workDir(context), "tag_${System.currentTimeMillis()}.$realExt")
+        val outFile = File(workDir(context), "tag_${nextScratchToken()}.$realExt")
         val jpegBytes = loadCoverJpegBytes(context, song.albumArtUri, maxDim = 1000, quality = 90)
         val coverDims = jpegBytes?.let { readImageDimensions(it) }
         val hasCover = jpegBytes != null && jpegBytes.isNotEmpty()

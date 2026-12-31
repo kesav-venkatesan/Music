@@ -601,6 +601,32 @@ object TelegramChannelStore {
     private fun sanitizeFileKey(raw: String): String =
         raw.replace(Regex("""[^a-zA-Z0-9_-]"""), "_").take(64).ifBlank { "tg" }
 
+    private fun asciiSafeMultipartFileName(raw: String, fallbackExt: String): String {
+        val cleanExt = raw.substringAfterLast('.', "")
+            .lowercase()
+            .filter { it in 'a'..'z' || it in '0'..'9' }
+            .takeIf { it.isNotBlank() && it != "audio" }
+            ?: fallbackExt.lowercase().filter { it in 'a'..'z' || it in '0'..'9' }.ifBlank { "mp3" }
+        val base = raw.substringBeforeLast('.', raw)
+            .replace(Regex("""[^a-zA-Z0-9._ -]"""), "_")
+            .replace(Regex("""_+"""), "_")
+            .trim(' ', '_', '.')
+            .take(64)
+            .ifBlank { "track" }
+        return "$base.$cleanExt"
+    }
+
+    private fun parseTelegramRetryAfterMs(body: String, fallbackAttempt: Int): Long {
+        val sec = runCatching {
+            JSONObject(body).optJSONObject("parameters")?.optInt("retry_after", 0) ?: 0
+        }.getOrDefault(0)
+        return if (sec > 0) {
+            ((sec.coerceIn(1, 35)) + 1) * 1000L
+        } else {
+            (2000L * fallbackAttempt).coerceAtMost(10_000L)
+        }
+    }
+
     fun isLegacyDefaultBot(name: String): Boolean {
         val norm = name.trim().removePrefix("@").lowercase().replace(Regex("""[^a-z0-9]"""), "")
         return norm == "mymusiccloudbot"
@@ -1260,8 +1286,22 @@ object TelegramChannelStore {
             return@withContext false to "Already in Telegram (${upgradeCheck.existingLabel}) — same or higher quality."
         }
         val oldToReplace = if (upgradeCheck.shouldUpgrade) upgradeCheck.existing else null
-        val fileName = song.displayName.ifBlank { "${song.title}.mp3" }.replace(Regex("""[\\/:*?"<>|]"""), "_")
-        val mime = song.mimeType.takeIf { it.startsWith("audio/") } ?: "audio/mpeg"
+        val rawExt = song.displayName.substringAfterLast('.', "").lowercase()
+            .takeIf { it.isNotBlank() && it != "audio" }
+            ?: when {
+                song.mimeType.contains("flac", true) -> "flac"
+                song.mimeType.contains("mp4", true) || song.mimeType.contains("m4a", true) || song.mimeType.contains("aac", true) -> "m4a"
+                song.mimeType.contains("ogg", true) || song.mimeType.contains("opus", true) -> "ogg"
+                else -> "mp3"
+            }
+        val fileName = song.displayName.ifBlank { "${song.title}.$rawExt" }.replace(Regex("""[\\/:*?"<>|]"""), "_")
+        val multipartFileName = asciiSafeMultipartFileName(fileName, rawExt)
+        val mime = song.mimeType.takeIf { it.startsWith("audio/") } ?: when (rawExt) {
+            "flac" -> "audio/flac"
+            "m4a", "mp4", "alac" -> "audio/mp4"
+            "ogg", "opus" -> "audio/ogg"
+            else -> "audio/mpeg"
+        }
 
         // Embed the EXACT edited metadata & cover image into the .mp3/.flac file bytes themselves
         // so anyone downloading directly from Telegram (or rejoining chunks) gets the updated tags & cover!
@@ -1332,34 +1372,36 @@ object TelegramChannelStore {
                 "Content-Type: image/jpeg\r\n\r\n").toByteArray(Charsets.UTF_8)
         } else ByteArray(0)
         val thumbFooter = if (thumbJpeg != null && thumbJpeg.isNotEmpty()) "\r\n".toByteArray(Charsets.UTF_8) else ByteArray(0)
-        val audioHeader = ("--$boundary\r\nContent-Disposition: form-data; name=\"audio\"; filename=\"$fileName\"\r\n" +
+        val audioHeader = ("--$boundary\r\nContent-Disposition: form-data; name=\"audio\"; filename=\"$multipartFileName\"\r\n" +
             "Content-Type: $mime\r\n\r\n").toByteArray(Charsets.UTF_8)
         val footerBytes = "\r\n--$boundary--\r\n".toByteArray(Charsets.UTF_8)
-        val totalContentLen = headerBytes.size.toLong() +
-            thumbHeader.size + (thumbJpeg?.size ?: 0) + thumbFooter.size +
-            audioHeader.size + actualSize + footerBytes.size
 
         try {
             var lastErr = "Telegram upload failed"
             var successBody: String? = null
+            var sendThumb = thumbJpeg != null && thumbJpeg.isNotEmpty()
             for (attempt in 1..3) {
+                val activeThumb = if (sendThumb) thumbJpeg else null
+                val totalContentLen = headerBytes.size.toLong() +
+                    (if (activeThumb != null) thumbHeader.size + activeThumb.size + thumbFooter.size else 0) +
+                    audioHeader.size + actualSize + footerBytes.size
                 val res = runCatching {
                     val url = "https://api.telegram.org/bot$token/sendAudio"
                     val conn = (URL(url).openConnection() as HttpURLConnection).apply {
                         requestMethod = "POST"
                         doOutput = true
                         useCaches = false
-                        connectTimeout = 20_000
-                        readTimeout = 180_000
+                        connectTimeout = 25_000
+                        readTimeout = 240_000
                         setFixedLengthStreamingMode(totalContentLen)
                         setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
                         setRequestProperty("Connection", "close")
                     }
                     java.io.BufferedOutputStream(conn.outputStream, 32 * 1024).use { out ->
                         out.write(headerBytes)
-                        if (thumbJpeg != null && thumbJpeg.isNotEmpty()) {
+                        if (activeThumb != null) {
                             out.write(thumbHeader)
-                            out.write(thumbJpeg)
+                            out.write(activeThumb)
                             out.write(thumbFooter)
                         }
                         out.write(audioHeader)
@@ -1394,15 +1436,22 @@ object TelegramChannelStore {
                     successBody = body
                     break
                 }
+                val desc = if (code > 0) runCatching { JSONObject(body).optString("description") }.getOrNull().orEmpty() else ""
+                val isThumbError = code == 400 && sendThumb &&
+                    (desc.contains("thumb", true) || desc.contains("photo", true) || desc.contains("image", true))
+                if (isThumbError) {
+                    sendThumb = false
+                    continue
+                }
                 val retryable = code == -1 || code == 429 || code in 500..599
                 if (code > 0) {
-                    val desc = runCatching { JSONObject(body).optString("description") }.getOrNull()
-                    lastErr = "Upload failed (HTTP $code): ${desc?.takeIf { it.isNotBlank() } ?: body.take(120)}"
+                    lastErr = "Upload failed (HTTP $code): ${desc.ifBlank { body.take(120) }}"
                 } else {
                     lastErr = ioErr ?: "Connection reset"
                 }
                 if (!retryable || attempt == 3) break
-                Thread.sleep(1500L * attempt)
+                val waitMs = if (code == 429) parseTelegramRetryAfterMs(body, attempt) else (1500L * attempt)
+                Thread.sleep(waitMs)
             }
             if (successBody == null) {
                 return@withContext false to lastErr
@@ -1548,8 +1597,8 @@ object TelegramChannelStore {
         var part1ThumbFid = ""
         var totalBytesSent = 0L
 
+        val partTmp = File(context.cacheDir, "tg_chunk_${groupId}.tmp")
         try {
-            val partTmp = File(context.cacheDir, "tg_chunk_${groupId}.tmp")
             AudioTagEmbedder.openStreamForUpload(context, song, taggedFile)?.use { inp ->
                 val ioBuf = ByteArray(64 * 1024)
                 for (partIdx in 0 until totalParts) {
@@ -1572,7 +1621,8 @@ object TelegramChannelStore {
                     }
                     if (writtenToTmp <= 0L) break
 
-                    val partFileName = "${baseName}_part${partNum}of${totalParts}.part"
+                    val safeChunkBase = asciiSafeMultipartFileName(fileName, "bin").substringBeforeLast('.')
+                    val partFileName = "${safeChunkBase}_part${partNum}of${totalParts}.part"
                     val caption = buildChunkCaption(groupId, partNum, totalParts, uploadSize, fileName, mime, song)
                     val boundary = "----AppleMusicChunk${System.currentTimeMillis()}_$partNum"
                     val headerBytes = buildString {
@@ -1591,21 +1641,23 @@ object TelegramChannelStore {
                     val docHeader = ("--$boundary\r\nContent-Disposition: form-data; name=\"document\"; filename=\"$partFileName\"\r\n" +
                         "Content-Type: application/octet-stream\r\n\r\n").toByteArray(Charsets.UTF_8)
                     val footerBytes = "\r\n--$boundary--\r\n".toByteArray(Charsets.UTF_8)
-                    val totalContentLen = headerBytes.size.toLong() +
-                        thumbHeader.size + (if (partNum == 1) thumbJpeg?.size ?: 0 else 0) + thumbFooter.size +
-                        docHeader.size + writtenToTmp + footerBytes.size
 
                     var successBody: String? = null
                     var lastErr = "Part $partNum/$totalParts failed"
+                    var sendThumb = partNum == 1 && thumbJpeg != null && thumbJpeg.isNotEmpty()
                     for (attempt in 1..3) {
+                        val activeThumb = if (sendThumb) thumbJpeg else null
+                        val totalContentLen = headerBytes.size.toLong() +
+                            (if (activeThumb != null) thumbHeader.size + activeThumb.size + thumbFooter.size else 0) +
+                            docHeader.size + writtenToTmp + footerBytes.size
                         val res = runCatching {
                             val url = "https://api.telegram.org/bot$token/sendDocument"
                             val conn = (URL(url).openConnection() as HttpURLConnection).apply {
                                 requestMethod = "POST"
                                 doOutput = true
                                 useCaches = false
-                                connectTimeout = 20_000
-                                readTimeout = 180_000
+                                connectTimeout = 25_000
+                                readTimeout = 240_000
                                 // Exact Content-Length (NO chunked transfer!) + Connection: close stops
                                 // Telegram nginx `Connection reset` and mid-upload hangs on 5G/Wi-Fi!
                                 setFixedLengthStreamingMode(totalContentLen)
@@ -1614,9 +1666,9 @@ object TelegramChannelStore {
                             }
                             java.io.BufferedOutputStream(conn.outputStream, 32 * 1024).use { out ->
                                 out.write(headerBytes)
-                                if (partNum == 1 && thumbJpeg != null && thumbJpeg.isNotEmpty()) {
+                                if (activeThumb != null) {
                                     out.write(thumbHeader)
-                                    out.write(thumbJpeg)
+                                    out.write(activeThumb)
                                     out.write(thumbFooter)
                                 }
                                 out.write(docHeader)
@@ -1652,15 +1704,22 @@ object TelegramChannelStore {
                             successBody = body
                             break
                         }
+                        val desc = if (code > 0) runCatching { JSONObject(body).optString("description") }.getOrNull().orEmpty() else ""
+                        val isThumbError = code == 400 && sendThumb &&
+                            (desc.contains("thumb", true) || desc.contains("photo", true) || desc.contains("image", true))
+                        if (isThumbError) {
+                            sendThumb = false
+                            continue
+                        }
                         val retryable = code == -1 || code == 429 || code in 500..599
                         if (code > 0) {
-                            val desc = runCatching { JSONObject(body).optString("description") }.getOrNull()
-                            lastErr = "Part $partNum/$totalParts failed (HTTP $code): ${desc?.takeIf { it.isNotBlank() } ?: body.take(120)}"
+                            lastErr = "Part $partNum/$totalParts failed (HTTP $code): ${desc.ifBlank { body.take(120) }}"
                         } else {
                             lastErr = "Part $partNum/$totalParts: ${ioErr ?: "Connection reset"}"
                         }
                         if (!retryable || attempt == 3) break
-                        Thread.sleep(1500L * attempt)
+                        val waitMs = if (code == 429) parseTelegramRetryAfterMs(body, attempt) else (1500L * attempt)
+                        Thread.sleep(waitMs)
                     }
 
                     if (successBody == null) {
@@ -1763,6 +1822,7 @@ object TelegramChannelStore {
         } catch (ex: Exception) {
             return false to (ex.message ?: "Chunked Telegram upload failed")
         } finally {
+            runCatching { partTmp.delete() }
             runCatching { taggedFile?.delete() }
         }
     }

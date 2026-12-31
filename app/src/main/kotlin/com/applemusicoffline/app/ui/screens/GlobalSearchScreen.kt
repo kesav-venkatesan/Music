@@ -860,13 +860,13 @@ fun GlobalSearchScreen(
             sessionState.visibleMoviesLimitState.value = 25
         }
         loadStatusText = "Loading ${dir.name}'s movies…"
-        personLiveStage = "starting · v2.4.2"
+        personLiveStage = "starting · v2.4.3"
         val watchdog = launch {
             delay(15_000L)
             if (isLoading && selectedDirector?.name == dir.name) {
                 isLoading = false
                 if (personMovies.isEmpty() && personLoadError == null) {
-                    personLoadError = "v2.4.2 · Timed out (>15s). Tap Retry."
+                    personLoadError = "v2.4.3 · Timed out (>15s). Tap Retry."
                 }
             }
         }
@@ -897,7 +897,7 @@ fun GlobalSearchScreen(
         } catch (ce: kotlinx.coroutines.CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            personLoadError = "v2.4.2 crash: ${t.javaClass.simpleName}: ${t.message?.take(60).orEmpty()}"
+            personLoadError = "v2.4.3 crash: ${t.javaClass.simpleName}: ${t.message?.take(60).orEmpty()}"
         } finally {
             watchdog.cancel()
             isLoading = false
@@ -945,13 +945,13 @@ fun GlobalSearchScreen(
             sessionState.visibleMoviesLimitState.value = 25
         }
         loadStatusText = "Loading ${actor.name}'s movies…"
-        personLiveStage = "starting · v2.4.2"
+        personLiveStage = "starting · v2.4.3"
         val watchdog = launch {
             delay(15_000L)
             if (isLoading && selectedActor?.name == actor.name) {
                 isLoading = false
                 if (personMovies.isEmpty() && personLoadError == null) {
-                    personLoadError = "v2.4.2 · Timed out (>15s). Tap Retry."
+                    personLoadError = "v2.4.3 · Timed out (>15s). Tap Retry."
                 }
             }
         }
@@ -982,7 +982,7 @@ fun GlobalSearchScreen(
         } catch (ce: kotlinx.coroutines.CancellationException) {
             throw ce
         } catch (t: Throwable) {
-            personLoadError = "v2.4.2 crash: ${t.javaClass.simpleName}: ${t.message?.take(60).orEmpty()}"
+            personLoadError = "v2.4.3 crash: ${t.javaClass.simpleName}: ${t.message?.take(60).orEmpty()}"
         } finally {
             watchdog.cancel()
             isLoading = false
@@ -1891,7 +1891,7 @@ fun GlobalSearchScreen(
                                 fontSize = 13.sp
                             )
                             Text(
-                                personLiveStage.ifBlank { "Checking Apple Music & Wikipedia" } + " · v2.4.2",
+                                personLiveStage.ifBlank { "Checking Apple Music & Wikipedia" } + " · v2.4.3",
                                 color = AppleTextSecondary.copy(alpha = 0.65f),
                                 fontSize = 11.sp,
                                 textAlign = TextAlign.Center,
@@ -1904,7 +1904,7 @@ fun GlobalSearchScreen(
                                             .clip(RoundedCornerShape(18.dp))
                                             .background(AppleCardElevated)
                                             .clickable {
-                                                val msg = "v2.4.2 · ${elapsedSec}s · ${personLiveStage.ifBlank { "init" }}"
+                                                val msg = "v2.4.3 · ${elapsedSec}s · ${personLiveStage.ifBlank { "init" }}"
                                                 GlobalMusicClient.copyToClipboard(context, "Discover Diagnostic", msg)
                                                 Toast.makeText(context, "Diagnostic copied", Toast.LENGTH_SHORT).show()
                                             }
@@ -1928,7 +1928,7 @@ fun GlobalSearchScreen(
                 } else if (filteredMovies.isEmpty()) {
                     val diagText = personLoadError?.takeIf { it.isNotBlank() }
                         ?: GlobalMusicClient.lastPersonLoadSummary.takeIf { it.isNotBlank() }
-                        ?: "v2.4.2 · No response details"
+                        ?: "v2.4.3 · No response details"
                     Box(Modifier.weight(1f).fillMaxWidth().padding(28.dp), contentAlignment = Alignment.Center) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             Text(
@@ -3004,13 +3004,30 @@ private fun SongRequestsOverlay(
 ) {
     var pendingRemoval by remember { mutableStateOf<PendingRequestRemoval?>(null) }
     var longPressEntry by remember { mutableStateOf<com.applemusicoffline.app.data.SongRequestEntry?>(null) }
+    var selectedUsernameFilter by remember { mutableStateOf("All") }
     val undoProgress = remember { Animatable(1f) }
     val latestOnRemove by rememberUpdatedState(onRemove)
     val latestPending by rememberUpdatedState(pendingRemoval)
 
-    val visibleRequests = remember(requests, pendingRemoval) {
+    val unremovedRequests = remember(requests, pendingRemoval) {
         val pendingKey = pendingRemoval?.entry?.key
         if (pendingKey == null) requests else requests.filterNot { it.key == pendingKey }
+    }
+    val usernameCounts = remember(unremovedRequests) {
+        unremovedRequests
+            .groupingBy { it.requestedBy.trim().ifBlank { "Friend" } }
+            .eachCount()
+            .entries
+            .sortedByDescending { it.value }
+    }
+    LaunchedEffect(usernameCounts) {
+        if (selectedUsernameFilter != "All" && usernameCounts.none { it.key.equals(selectedUsernameFilter, ignoreCase = true) }) {
+            selectedUsernameFilter = "All"
+        }
+    }
+    val visibleRequests = remember(unremovedRequests, selectedUsernameFilter) {
+        if (selectedUsernameFilter == "All") unremovedRequests
+        else unremovedRequests.filter { it.requestedBy.trim().ifBlank { "Friend" }.equals(selectedUsernameFilter, ignoreCase = true) }
     }
 
     // 5-second countdown before permanently removing from Firebase
@@ -3070,7 +3087,11 @@ private fun SongRequestsOverlay(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        if (visibleRequests.isEmpty()) "No pending requests" else "${visibleRequests.size} requested",
+                        when {
+                            unremovedRequests.isEmpty() -> "No pending requests"
+                            selectedUsernameFilter != "All" -> "${visibleRequests.size} of ${unremovedRequests.size} from $selectedUsernameFilter"
+                            else -> "${unremovedRequests.size} requested"
+                        },
                         color = AppleTextSecondary,
                         fontSize = 12.sp
                     )
@@ -3082,12 +3103,61 @@ private fun SongRequestsOverlay(
                         Icon(Icons.Rounded.Refresh, "Refresh requests", tint = Color.White)
                     }
                 }
-                if (isOwnerView && visibleRequests.isNotEmpty()) {
+                if (isOwnerView && unremovedRequests.isNotEmpty()) {
                     TextButton(onClick = {
                         pendingRemoval = null
                         onClearAll()
                     }) {
-                        Text("Clear", color = AppleRed, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                        Text("Clear All", color = AppleRed, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+
+            // Filter by username (Owner view)
+            if (isOwnerView && usernameCounts.isNotEmpty()) {
+                LazyRow(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    item(key = "user_all") {
+                        val active = selectedUsernameFilter == "All"
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(if (active) AppleRed else Color(0xFF1F1F25))
+                                .border(0.6.dp, if (active) Color.Transparent else Color.White.copy(alpha = 0.12f), RoundedCornerShape(16.dp))
+                                .clickable { selectedUsernameFilter = "All" }
+                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                "All (${unremovedRequests.size})",
+                                color = if (active) Color.White else AppleTextSecondary,
+                                fontSize = 12.sp,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                    items(usernameCounts, key = { "u_${it.key.lowercase()}" }) { (userName, cnt) ->
+                        val active = selectedUsernameFilter.equals(userName, ignoreCase = true)
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(if (active) AppleRed else Color(0xFF1F1F25))
+                                .border(0.6.dp, if (active) Color.Transparent else Color.White.copy(alpha = 0.12f), RoundedCornerShape(16.dp))
+                                .clickable { selectedUsernameFilter = if (active) "All" else userName }
+                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                "$userName ($cnt)",
+                                color = if (active) Color.White else AppleTextSecondary,
+                                fontSize = 12.sp,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                maxLines = 1
+                            )
+                        }
                     }
                 }
             }
@@ -3937,7 +4007,7 @@ private fun TelegramSendBuilderSheet(
     var statusText by remember { mutableStateOf<String?>(null) }
     var isVerifyingAi by remember(track.trackId) { mutableStateOf(false) }
     var aiNote by remember(track.trackId) { mutableStateOf<String?>(null) }
-    var suppressNextAutoFill by remember(track.trackId) { mutableStateOf(false) }
+    var skipAutoFillForQuery by remember(track.trackId) { mutableStateOf<String?>(null) }
 
     val builtMessage = remember(
         currentTrack, includeSongName, includeYear, includeDirector, includeArtist, includeAlbum, selectedLang
@@ -3954,9 +4024,10 @@ private fun TelegramSendBuilderSheet(
     }
     var editableMessage by remember(track.trackId) { mutableStateOf(builtMessage) }
     LaunchedEffect(builtMessage) {
-        if (suppressNextAutoFill) {
-            suppressNextAutoFill = false
+        if (skipAutoFillForQuery != null && builtMessage == skipAutoFillForQuery) {
+            skipAutoFillForQuery = null
         } else {
+            skipAutoFillForQuery = null
             editableMessage = builtMessage
         }
     }
@@ -3978,43 +4049,54 @@ private fun TelegramSendBuilderSheet(
             Text("Send to Telegram Bot", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
 
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(Color(0xFF101014))
-                    .border(0.6.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(12.dp))
-                    .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
-                verticalAlignment = Alignment.CenterVertically
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Box(modifier = Modifier.weight(1f)) {
-                    if (editableMessage.isEmpty()) {
-                        Text(
-                            "Type or select fields below…",
-                            color = AppleTextSecondary.copy(alpha = 0.7f),
-                            fontSize = 14.sp
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color(0xFF101014))
+                        .border(0.6.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(12.dp))
+                        .padding(start = 12.dp, end = 2.dp, top = 6.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(modifier = Modifier.weight(1f)) {
+                        if (editableMessage.isEmpty()) {
+                            Text(
+                                "Type or select fields below…",
+                                color = AppleTextSecondary.copy(alpha = 0.7f),
+                                fontSize = 14.sp
+                            )
+                        }
+                        BasicTextField(
+                            value = editableMessage,
+                            onValueChange = { editableMessage = it },
+                            textStyle = TextStyle(
+                                color = Color.White,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                lineHeight = 20.sp
+                            ),
+                            cursorBrush = SolidColor(TelegramAccent),
+                            maxLines = 3,
+                            modifier = Modifier.fillMaxWidth()
                         )
                     }
-                    BasicTextField(
-                        value = editableMessage,
-                        onValueChange = { editableMessage = it },
-                        textStyle = TextStyle(
-                            color = Color.White,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            lineHeight = 20.sp
-                        ),
-                        cursorBrush = SolidColor(TelegramAccent),
-                        maxLines = 3,
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                    IconButton(onClick = {
+                        GlobalMusicClient.copyToClipboard(context, "Telegram Query", finalMessage)
+                        Toast.makeText(context, "Copied: $finalMessage", Toast.LENGTH_SHORT).show()
+                    }) {
+                        Icon(Icons.Rounded.ContentCopy, "Copy", tint = Color.White, modifier = Modifier.size(18.dp))
+                    }
                 }
-                Spacer(Modifier.width(6.dp))
                 Box(
                     modifier = Modifier
-                        .size(32.dp)
+                        .size(44.dp)
                         .clip(CircleShape)
-                        .background(Color.White.copy(alpha = 0.08f))
-                        .border(0.6.dp, Color(0xFF9B72CB).copy(alpha = 0.5f), CircleShape)
+                        .background(Color(0xFF2C2C32))
+                        .border(0.6.dp, Color.White.copy(alpha = 0.12f), CircleShape)
                         .clickable(enabled = !isVerifyingAi) {
                             scope.launch {
                                 isVerifyingAi = true
@@ -4025,11 +4107,21 @@ private fun TelegramSendBuilderSheet(
                                     geminiApiKey = geminiApiKey,
                                     selectedGeminiModel = selectedGeminiModel
                                 )
-                                suppressNextAutoFill = true
+                                val nextLang = if (res.language != null && res.language in listOf("Tamil", "Telugu", "Malayalam", "Kannada", "Hindi", "English")) {
+                                    res.language
+                                } else selectedLang
+                                val predictedBuilt = GlobalMusicClient.buildTelegramMessage(
+                                    track = res.correctedTrack,
+                                    includeSongName = includeSongName,
+                                    includeYear = includeYear,
+                                    includeDirector = includeDirector,
+                                    includeArtist = includeArtist,
+                                    includeAlbum = includeAlbum,
+                                    language = nextLang
+                                )
+                                skipAutoFillForQuery = if (predictedBuilt != builtMessage) predictedBuilt else null
                                 currentTrack = res.correctedTrack
-                                if (res.language != null && res.language in listOf("Tamil", "Telugu", "Malayalam", "Kannada", "Hindi", "English")) {
-                                    selectedLang = res.language
-                                }
+                                selectedLang = nextLang
                                 editableMessage = res.searchQuery
                                 aiNote = res.summary
                                 isVerifyingAi = false
@@ -4039,19 +4131,18 @@ private fun TelegramSendBuilderSheet(
                 ) {
                     if (isVerifyingAi) {
                         CircularProgressIndicator(
-                            color = Color(0xFF9B72CB),
+                            color = Color(0xFFB0B0B8),
                             strokeWidth = 2.dp,
-                            modifier = Modifier.size(15.dp)
+                            modifier = Modifier.size(18.dp)
                         )
                     } else {
-                        com.applemusicoffline.app.ui.components.GeminiSparkleMark(modifier = Modifier.size(18.dp))
+                        Icon(
+                            imageVector = Icons.Rounded.AutoAwesome,
+                            contentDescription = "Verify song details",
+                            tint = Color(0xFFB0B0B8),
+                            modifier = Modifier.size(20.dp)
+                        )
                     }
-                }
-                IconButton(onClick = {
-                    GlobalMusicClient.copyToClipboard(context, "Telegram Query", finalMessage)
-                    Toast.makeText(context, "Copied: $finalMessage", Toast.LENGTH_SHORT).show()
-                }) {
-                    Icon(Icons.Rounded.ContentCopy, "Copy", tint = Color.White, modifier = Modifier.size(18.dp))
                 }
             }
             aiNote?.let { note ->

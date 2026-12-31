@@ -370,6 +370,17 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 refreshManagedUsers()
             }
         }
+        // Auto-refresh song requests the instant TDLib finishes connecting so the Owner always sees ALL requests!
+        viewModelScope.launch {
+            var wasReady = false
+            com.applemusicoffline.app.data.TdlibManager.authState.collect { st ->
+                val isReady = st is com.applemusicoffline.app.data.TdlibAuthState.Ready
+                if (isReady && !wasReady) {
+                    refreshSongRequests()
+                }
+                wasReady = isReady
+            }
+        }
         viewModelScope.launch {
             repository.songs.collect { updated ->
                 playback.refreshSongMeta(updated)
@@ -1233,11 +1244,19 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
             // Cache Apple Music HD cover locally if available so upload embeds crisp album artwork!
             var artUri = android.net.Uri.EMPTY
+            var tmpArtFile: java.io.File? = null
+            var cleanTaggedSingle: java.io.File? = null
+            try {
             appleMeta?.artworkUrl?.takeIf { it.startsWith("https://") }?.let { artUrl ->
                 runCatching {
-                    val tmpArt = java.io.File(app.cacheDir, "tg_transfer_art_${System.currentTimeMillis()}.jpg")
+                    val tmpArt = java.io.File(app.cacheDir, "tg_transfer_art_${System.nanoTime()}.jpg")
                     java.net.URL(artUrl).openStream().use { inp -> tmpArt.outputStream().use { out -> inp.copyTo(out) } }
-                    if (tmpArt.exists() && tmpArt.length() > 1024L) artUri = android.net.Uri.fromFile(tmpArt)
+                    if (tmpArt.exists() && tmpArt.length() > 1024L) {
+                        tmpArtFile = tmpArt
+                        artUri = android.net.Uri.fromFile(tmpArt)
+                    } else {
+                        tmpArt.delete()
+                    }
                 }
             }
 
@@ -1269,7 +1288,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             )
 
             // Stage 1.5: Strip old Telegram bot metadata & save clean JioSaavn/Apple Music Movie Name & Genre INSIDE the single song file FIRST!
-            val cleanTaggedSingle = com.applemusicoffline.app.data.AudioTagEmbedder.createTaggedCopyIfSupported(
+            cleanTaggedSingle = com.applemusicoffline.app.data.AudioTagEmbedder.createTaggedCopyIfSupported(
                 context = app,
                 song = rawTempSong,
                 composer = appleMeta?.musicDirectorHint,
@@ -1282,15 +1301,18 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 uri = android.net.Uri.fromFile(fileToUpload)
             )
 
-            // Stage 2 (50–100%): Upload the single clean tagged song to Private Telegram Channel
-            // (auto-splits >18 MB files into parts as usual + auto-publishes to Firebase!)
-            val (upOk, upMsg) = com.applemusicoffline.app.data.TelegramChannelStore.uploadSongToTelegram(
-                context = app,
-                song = tempSong,
-                skipReTag = cleanTaggedSingle != null
-            ) { pct ->
-                upsertCloudUploadItem(CloudUploadQueueItem(uploadId, title, "Telegram Channel", "UPLOADING", 50 + (pct / 2), "Sending to Channel & Firebase ($pct%)"))
-                com.applemusicoffline.app.data.CloudUploadNotifier.showProgress(app, notifId, title, "Sending to Channel & Firebase", 50 + (pct / 2))
+            // Stage 2 (50–100%): Upload sequentially via `channelUploadMutex` so multiple queued bot transfers
+            // never saturate mobile uplink or trigger Telegram HTTP 429 / Connection reset!
+            val (upOk, upMsg) = channelUploadMutex.withLock {
+                upsertCloudUploadItem(CloudUploadQueueItem(uploadId, title, "Telegram Channel", "UPLOADING", 50, "Sending to Channel & Firebase (0%)"))
+                com.applemusicoffline.app.data.TelegramChannelStore.uploadSongToTelegram(
+                    context = app,
+                    song = tempSong,
+                    skipReTag = cleanTaggedSingle != null
+                ) { pct ->
+                    upsertCloudUploadItem(CloudUploadQueueItem(uploadId, title, "Telegram Channel", "UPLOADING", 50 + (pct / 2), "Sending to Channel & Firebase ($pct%)"))
+                    com.applemusicoffline.app.data.CloudUploadNotifier.showProgress(app, notifId, title, "Sending to Channel & Firebase", 50 + (pct / 2))
+                }
             }
             upsertCloudUploadItem(
                 CloudUploadQueueItem(
@@ -1302,12 +1324,6 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     message = upMsg
                 )
             )
-            // Free staged tagged copy & TDLib temporary copy immediately after channel upload finishes!
-            runCatching { cleanTaggedSingle?.delete() }
-            runCatching {
-                com.applemusicoffline.app.data.TdlibManager.deleteTdlibCachedFile(fileId)
-                com.applemusicoffline.app.data.TdlibManager.trimTdlibTempFiles(app, maxBytes = 80L * 1024L * 1024L)
-            }
             com.applemusicoffline.app.data.CloudUploadNotifier.showComplete(app, notifId, title, "Telegram & Firebase", upOk, upMsg)
             if (upOk) {
                 repository.refreshMetadataOnly()
@@ -1315,6 +1331,15 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             }
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
                 showToast(if (upOk) "Saved to Telegram ✓" else upMsg)
+            }
+            } finally {
+                runCatching { tmpArtFile?.delete() }
+                runCatching { cleanTaggedSingle?.delete() }
+                com.applemusicoffline.app.data.TdlibManager.markTransferPathActive(fullFile.absolutePath, false)
+                runCatching {
+                    com.applemusicoffline.app.data.TdlibManager.deleteTdlibCachedFile(fileId)
+                    com.applemusicoffline.app.data.TdlibManager.trimTdlibTempFiles(app, maxBytes = 80L * 1024L * 1024L)
+                }
             }
             } finally {
                 activeTgTransferKeys.remove(candKey)
@@ -1887,6 +1912,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private val uploadScope = kotlinx.coroutines.CoroutineScope(
         kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO
     )
+    private val channelUploadMutex = kotlinx.coroutines.sync.Mutex()
     private val uploadNotifIdGen = java.util.concurrent.atomic.AtomicInteger(4100)
 
     fun uploadSongToTelegramCloud(song: Song) {

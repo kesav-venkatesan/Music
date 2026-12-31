@@ -157,4 +157,124 @@ class DiscoverPipelineTest {
         assertTrue("Pokkiri did not resolve to Nee Mutham Ondru: ${vRes.correctedTrack.title}", vRes.correctedTrack.title.contains("Nee Mutham Ondru", ignoreCase = true))
         assertTrue("Pokkiri year was not fixed to 2007: ${vRes.correctedTrack.year}", vRes.correctedTrack.year == 2007)
     }
+
+    @Test
+    fun verifyFiveMoviesAllSongsFromAppleMusic() = runBlocking {
+        data class MovieCase(
+            val label: String,
+            val collectionId: Long,
+            val albumName: String,
+            val year: Int,
+            val mustMatch: Map<String, String> = emptyMap()
+        )
+        val suites = listOf(
+            // Test 1: Villu (all 8 songs fetched straight from Apple Music)
+            MovieCase(
+                label = "Test 1: Villu (2009)",
+                collectionId = 1705942047L,
+                albumName = "Villu",
+                year = 2009,
+                mustMatch = mapOf(
+                    "Hey Rama" to "Hey Rama Rama",
+                    "Nee Kobapattal" to "Nee Kobapattaal",
+                    "Daddy Mummy" to "Daddy Mummy",
+                    "Vaada Maappilley" to "Vaada Maappilley"
+                )
+            ),
+            // Test 2: Pokkiri (all 8 songs — incl. "Tamil Tamil" -> "Nee Mutham Ondru" & Remix!)
+            MovieCase(
+                label = "Test 2: Pokkiri (2007)",
+                collectionId = 1874967020L,
+                albumName = "Pokkiri",
+                year = 2007,
+                mustMatch = mapOf(
+                    "Tamil Tamil (From" to "Nee Mutham Ondru",
+                    "Tamil Tamil (Remix" to "Nee Mutham Ondru (Remix)",
+                    "Dol Dol" to "Dole Dole Than",
+                    "Yen Chellaperu" to "En Chella Peru Apple"
+                )
+            ),
+            // Test 3: Ghilli / Gilli (spelling mismatch test — MUST stay Tamil, NEVER Kannada!)
+            MovieCase(
+                label = "Test 3: Gilli/Ghilli (2004)",
+                collectionId = 1874971765L,
+                albumName = "Gilli",
+                year = 2004,
+                mustMatch = mapOf(
+                    "Appadipodu" to "Appadi Podu",
+                    "Gillie" to "Soora Thenga",
+                    "Kokkorakko" to "Kokkarakko"
+                )
+            ),
+            // Test 4: Imaikkaa Nodigal ("Neeyum Naanum Anbe" — MUST stay Tamil, NEVER Telugu dub!)
+            MovieCase(
+                label = "Test 4: Imaikkaa Nodigal (2018)",
+                collectionId = 1403853568L,
+                albumName = "Imaikkaa Nodigal",
+                year = 2018,
+                mustMatch = mapOf(
+                    "Neeyum Naanum Anbe" to "Neeyum Naanum Anbe",
+                    "Kadhalikathey" to "Kadhalikathey",
+                    "Vilambara Idaiveli" to "Vilambara Idaiveli"
+                )
+            ),
+            // Test 5: Azhagiya Tamil Magan (spelling mismatch test!)
+            MovieCase(
+                label = "Test 5: Azhagiya Tamil Magan (2007)",
+                collectionId = 561074823L,
+                albumName = "Azagiya Tamilmagan",
+                year = 2007,
+                mustMatch = mapOf(
+                    "Ella Pugazhum" to "Ella Pugazhum",
+                    "Valayapatti" to "Valayapatti"
+                )
+            )
+        )
+
+        var totalTracksChecked = 0
+        for (suite in suites) {
+            var tracks = GlobalMusicClient.fetchAlbumTracks(suite.collectionId)
+            if (tracks.isEmpty()) {
+                val (_, fallbackTracks) = GlobalMusicClient.fetchMovieSoundtrack(
+                    PersonMovie(suite.albumName, suite.year, "Tamil")
+                )
+                tracks = fallbackTracks
+            }
+            println("\n=== ${suite.label} (${tracks.size} Apple Music tracks) ===")
+            assertTrue("${suite.label} returned 0 tracks", tracks.isNotEmpty())
+            for (trk in tracks) {
+                totalTracksChecked++
+                val res = GlobalMusicClient.verifyAndCorrectTrackWithAi(
+                    track = trk,
+                    userQuery = GlobalMusicClient.buildTelegramMessage(
+                        trk, true, false, false, false, true, "None"
+                    ),
+                    geminiApiKey = ""
+                )
+                println("  IN:  '${trk.title}' | artist='${trk.artist}' | yr=${trk.year} | dur=${trk.durationMs / 1000}s")
+                println("  OUT: '${res.correctedTrack.title}' | artist='${res.correctedTrack.artist}' | yr=${res.correctedTrack.year} | lang=${res.language} | q='${res.searchQuery}'")
+                assertTrue("${suite.label}: empty output title for ${trk.title}", res.correctedTrack.title.isNotBlank())
+                assertTrue("${suite.label}: stray quote in title: ${res.correctedTrack.title}", !res.correctedTrack.title.contains('"'))
+                assertTrue("${suite.label}: empty artist for ${trk.title}", res.correctedTrack.artist.isNotBlank())
+                assertTrue("${suite.label}: year mismatch for ${trk.title}: got ${res.correctedTrack.year}, expected ${suite.year}", res.correctedTrack.year == suite.year)
+                assertTrue("${suite.label}: wrong language for ${trk.title}: ${res.language}", res.language == null || res.language.equals("Tamil", true))
+                if (suite.albumName == "Villu" && trk.title == "Jalsa Jalsa" && trk.durationMs in 235_000L..245_000L) {
+                    assertTrue("Villu Jalsa Jalsa 240s should match Remix, got '${res.correctedTrack.title}'", res.correctedTrack.title.contains("Remix", true))
+                }
+                for ((inputSubstr, expectedSubstr) in suite.mustMatch) {
+                    val isRemixKey = inputSubstr.contains("Remix", true)
+                    val isRemixTrack = trk.title.contains("Remix", true)
+                    if (trk.title.contains(inputSubstr, ignoreCase = true) && isRemixKey == isRemixTrack) {
+                        val normOut = res.correctedTrack.title.lowercase().replace(Regex("[^a-z0-9]"), "")
+                        val normExp = expectedSubstr.lowercase().replace(Regex("[^a-z0-9]"), "")
+                        assertTrue(
+                            "${suite.label}: '${trk.title}' expected '$expectedSubstr' but got '${res.correctedTrack.title}'",
+                            normOut == normExp || normOut.contains(normExp) || normExp.contains(normOut)
+                        )
+                    }
+                }
+            }
+        }
+        println("\n=== ALL 5 MOVIE TESTS COMPLETE: $totalTracksChecked tracks verified ===")
+    }
 }
