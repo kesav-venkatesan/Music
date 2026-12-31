@@ -45,6 +45,29 @@ data class FirebaseSyncResult(
     val message: String
 )
 
+data class FirebaseSmartPlaylistSong(
+    val songNameKey: String,
+    val songKey: String,
+    val title: String,
+    val album: String,
+    val artist: String,
+    val year: Int = 0,
+    val language: String = "",
+    val genres: List<String> = emptyList(),
+    val actors: List<String> = emptyList(),
+    val actresses: List<String> = emptyList(),
+    val musicDirector: String = "",
+    val singers: List<String> = emptyList()
+)
+
+data class FirebaseSmartPlaylist(
+    val category: String, // "genres" | "actors" | "actresses" | "directors" | "singers"
+    val slug: String,
+    val name: String,
+    val songs: List<FirebaseSmartPlaylistSong>,
+    val updatedAtMs: Long = 0L
+)
+
 data class SongRequestEntry(
     val key: String,
     val track: GlobalTrack,
@@ -303,7 +326,8 @@ object FirebaseCatalogStore {
         genre: String,
         year: Int,
         thumbFileId: String = "",
-        artUrl: String = ""
+        artUrl: String = "",
+        analyzedMeta: AnalyzedSongMetadata? = null
     ): Pair<Boolean, String> {
         val cfg = loadConfig(context)
         if (!cfg.canWrite) return false to "Firebase is in Read-Only mode"
@@ -328,6 +352,15 @@ object FirebaseCatalogStore {
             put("year", year)
             if (thumbFileId.isNotBlank()) put("thumbFileId", thumbFileId)
             if (artUrl.isNotBlank()) put("artUrl", artUrl)
+            if (analyzedMeta != null) {
+                put("genres", JSONArray().apply { analyzedMeta.genres.forEach { put(it) } })
+                put("singers", JSONArray().apply { analyzedMeta.singers.forEach { put(it) } })
+                put("actors", JSONArray().apply { analyzedMeta.actors.forEach { put(it) } })
+                put("actresses", JSONArray().apply { analyzedMeta.actresses.forEach { put(it) } })
+                if (analyzedMeta.musicDirector.isNotBlank()) put("musicDirector", analyzedMeta.musicDirector)
+                if (analyzedMeta.language.isNotBlank()) put("language", analyzedMeta.language)
+                put("aiAnalyzedAt", analyzedMeta.analyzedAtMs)
+            }
             put("updatedAt", System.currentTimeMillis())
         }.toString()
 
@@ -347,6 +380,20 @@ object FirebaseCatalogStore {
             conn.disconnect()
             if (code in 200..299) {
                 recordUsage(context, isWrite = true)
+                if (analyzedMeta != null) {
+                    runCatching {
+                        upsertSongIntoSmartPlaylistsSync(
+                            context = context,
+                            songKey = safeKey,
+                            title = title,
+                            album = analyzedMeta.movie.ifBlank { album },
+                            artist = artist,
+                            year = if (analyzedMeta.year > 0) analyzedMeta.year else year,
+                            meta = analyzedMeta
+                        )
+                    }
+                    saveLocalSongEnrichment(context, title, album, analyzedMeta)
+                }
                 true to "Published \"$title\" (${allParts.size} ${if (allParts.size == 1) "part" else "parts"}) to Firebase!"
             } else {
                 false to "Firebase write failed (HTTP $code): ${body.take(120)}"
@@ -354,6 +401,263 @@ object FirebaseCatalogStore {
         }.getOrElse { ex ->
             false to (ex.message ?: "Firebase write failed")
         }
+    }
+
+    private const val KEY_ENRICHED_META = "enriched_meta_json"
+
+    private fun enrichmentKey(title: String, album: String): String =
+        "${SongMetaAiAnalyzer.normalizedSongNameKey(title)}|${SongMetaAiAnalyzer.compactKey(SmartMetadataScanner.cleanMovieName(album).ifBlank { album })}"
+
+    private fun encodeAnalyzedMeta(meta: AnalyzedSongMetadata): JSONObject = JSONObject().apply {
+        put("genres", JSONArray().apply { meta.genres.forEach { put(it) } })
+        put("singers", JSONArray().apply { meta.singers.forEach { put(it) } })
+        put("actors", JSONArray().apply { meta.actors.forEach { put(it) } })
+        put("actresses", JSONArray().apply { meta.actresses.forEach { put(it) } })
+        put("musicDirector", meta.musicDirector)
+        put("movie", meta.movie)
+        put("year", meta.year)
+        put("language", meta.language)
+        put("analyzedAtMs", meta.analyzedAtMs)
+    }
+
+    private fun decodeAnalyzedMeta(o: JSONObject?): AnalyzedSongMetadata? {
+        if (o == null) return null
+        fun arr(k: String): List<String> {
+            val ja = o.optJSONArray(k) ?: return emptyList()
+            return buildList {
+                for (i in 0 until ja.length()) {
+                    ja.optString(i).trim().takeIf { it.isNotBlank() }?.let { add(it) }
+                }
+            }
+        }
+        val genres = arr("genres")
+        val singers = arr("singers")
+        val actors = arr("actors")
+        val actresses = arr("actresses")
+        val director = o.optString("musicDirector").trim()
+        val analyzedAt = o.optLong("aiAnalyzedAt", o.optLong("analyzedAtMs", 0L))
+        if (analyzedAt <= 0L && genres.isEmpty() && actors.isEmpty() && actresses.isEmpty() && director.isBlank() && singers.isEmpty()) {
+            return null
+        }
+        return AnalyzedSongMetadata(
+            genres = genres,
+            singers = singers,
+            actors = actors,
+            actresses = actresses,
+            musicDirector = director,
+            movie = o.optString("movie", o.optString("album")).trim(),
+            year = o.optInt("year", 0),
+            language = o.optString("language").trim(),
+            analyzedAtMs = if (analyzedAt > 0L) analyzedAt else System.currentTimeMillis()
+        )
+    }
+
+    fun saveLocalSongEnrichment(context: Context, title: String, album: String, meta: AnalyzedSongMetadata) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val root = runCatching { JSONObject(prefs.getString(KEY_ENRICHED_META, "{}").orEmpty()) }.getOrElse { JSONObject() }
+        val key = enrichmentKey(title, album)
+        val titleOnlyKey = SongMetaAiAnalyzer.normalizedSongNameKey(title)
+        val enc = encodeAnalyzedMeta(meta)
+        root.put(key, enc)
+        if (titleOnlyKey.isNotBlank() && !root.has(titleOnlyKey)) {
+            root.put(titleOnlyKey, enc)
+        }
+        prefs.edit().putString(KEY_ENRICHED_META, root.toString()).apply()
+    }
+
+    fun loadAllLocalSongEnrichments(context: Context): Map<String, AnalyzedSongMetadata> {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val root = runCatching { JSONObject(prefs.getString(KEY_ENRICHED_META, "{}").orEmpty()) }.getOrNull() ?: return emptyMap()
+        val out = mutableMapOf<String, AnalyzedSongMetadata>()
+        val keys = root.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            decodeAnalyzedMeta(root.optJSONObject(k))?.let { out[k] = it }
+        }
+        return out
+    }
+
+    fun lookupLocalSongEnrichment(
+        enrichments: Map<String, AnalyzedSongMetadata>,
+        title: String,
+        album: String
+    ): AnalyzedSongMetadata? =
+        enrichments[enrichmentKey(title, album)]
+            ?: enrichments[SongMetaAiAnalyzer.normalizedSongNameKey(title)]
+
+    /**
+     * Atomically upserts a song into every separate Firebase Smart Playlist node:
+     *   /smart_playlists/genres/<slug>
+     *   /smart_playlists/actors/<slug>
+     *   /smart_playlists/actresses/<slug>
+     *   /smart_playlists/directors/<slug>
+     *   /smart_playlists/singers/<slug>
+     * Uses normalized song name as the map key inside each playlist so ZERO duplicate song names
+     * can exist in any playlist!
+     */
+    fun upsertSongIntoSmartPlaylistsSync(
+        context: Context,
+        songKey: String,
+        title: String,
+        album: String,
+        artist: String,
+        year: Int,
+        meta: AnalyzedSongMetadata
+    ): Int {
+        val cfg = loadConfig(context)
+        if (!cfg.canWrite) return 0
+        val songNameKey = sanitizeKey(SongMetaAiAnalyzer.normalizedSongNameKey(title))
+        if (songNameKey.isBlank()) return 0
+
+        val songEntryJson = JSONObject().apply {
+            put("songKey", songKey)
+            put("title", title)
+            put("album", album)
+            put("artist", artist)
+            put("year", year)
+            put("language", meta.language)
+            put("genres", JSONArray().apply { meta.genres.forEach { put(it) } })
+            put("actors", JSONArray().apply { meta.actors.forEach { put(it) } })
+            put("actresses", JSONArray().apply { meta.actresses.forEach { put(it) } })
+            put("musicDirector", meta.musicDirector)
+            put("singers", JSONArray().apply { meta.singers.forEach { put(it) } })
+            put("updatedAt", System.currentTimeMillis())
+        }.toString()
+
+        val targets = linkedSetOf<Pair<String, String>>()
+        meta.genres.forEach { g -> g.trim().takeIf { it.length >= 2 }?.let { targets.add("genres" to it) } }
+        meta.actors.forEach { a -> a.trim().takeIf { it.length >= 2 }?.let { targets.add("actors" to SongMetaAiAnalyzer.canonicalPersonName(it)) } }
+        meta.actresses.forEach { a -> a.trim().takeIf { it.length >= 2 }?.let { targets.add("actresses" to SongMetaAiAnalyzer.canonicalPersonName(it)) } }
+        meta.musicDirector.trim().takeIf { it.length >= 2 }?.let { targets.add("directors" to SongMetaAiAnalyzer.canonicalPersonName(it)) }
+        meta.singers.forEach { s -> s.trim().takeIf { it.length >= 2 }?.let { targets.add("singers" to SongMetaAiAnalyzer.canonicalPersonName(it)) } }
+
+        var written = 0
+        for ((category, displayName) in targets) {
+            val slug = sanitizeKey(displayName.lowercase())
+            if (slug.isBlank()) continue
+            val okSong = runCatching {
+                val url = buildNodeUrl(cfg, "smart_playlists/$category/$slug/songs/$songNameKey")
+                val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "PUT"
+                    doOutput = true
+                    connectTimeout = 7000
+                    readTimeout = 9000
+                    setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                }
+                conn.outputStream.use { it.write(songEntryJson.toByteArray(Charsets.UTF_8)) }
+                val code = conn.responseCode
+                conn.disconnect()
+                if (code in 200..299) {
+                    recordUsage(context, isWrite = true)
+                    true
+                } else false
+            }.getOrDefault(false)
+
+            if (okSong) {
+                runCatching {
+                    val headerJson = JSONObject().apply {
+                        put("name", displayName)
+                        put("category", category)
+                        put("updatedAt", System.currentTimeMillis())
+                    }.toString()
+                    val url = buildNodeUrl(cfg, "smart_playlists/$category/$slug")
+                    val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "PATCH"
+                        doOutput = true
+                        connectTimeout = 6000
+                        readTimeout = 8000
+                        setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                    }
+                    conn.outputStream.use { it.write(headerJson.toByteArray(Charsets.UTF_8)) }
+                    conn.responseCode
+                    conn.disconnect()
+                }
+                written++
+            }
+        }
+        return written
+    }
+
+    /**
+     * Fetches all Firebase Smart Playlists (`/smart_playlists.json`) — works for both Owner and Read-Only users!
+     */
+    suspend fun fetchSmartPlaylists(context: Context): List<FirebaseSmartPlaylist> = withContext(Dispatchers.IO) {
+        val cfg = loadConfig(context)
+        if (!cfg.isConfigured) return@withContext emptyList()
+        runCatching {
+            val url = buildNodeUrl(cfg, "smart_playlists")
+            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 7000
+                readTimeout = 11_000
+                setRequestProperty("Accept", "application/json")
+            }
+            val code = conn.responseCode
+            val body = if (code in 200..299) conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() } else ""
+            conn.disconnect()
+            if (code !in 200..299 || body.isBlank() || body.trim() == "null") return@runCatching emptyList()
+            recordUsage(context, isWrite = false, bytesDownloaded = body.toByteArray(Charsets.UTF_8).size.toLong())
+            val root = JSONObject(body)
+            val playlists = mutableListOf<FirebaseSmartPlaylist>()
+            val categories = listOf("genres", "actors", "actresses", "directors", "singers")
+            for (cat in categories) {
+                val catObj = root.optJSONObject(cat) ?: continue
+                val slugKeys = catObj.keys()
+                while (slugKeys.hasNext()) {
+                    val slug = slugKeys.next()
+                    val plObj = catObj.optJSONObject(slug) ?: continue
+                    val name = plObj.optString("name").ifBlank { slug.replace('_', ' ') }.trim()
+                    val songsObj = plObj.optJSONObject("songs") ?: continue
+                    val seenSongNames = mutableSetOf<String>()
+                    val tracks = mutableListOf<FirebaseSmartPlaylistSong>()
+                    val sKeys = songsObj.keys()
+                    while (sKeys.hasNext()) {
+                        val sk = sKeys.next()
+                        val so = songsObj.optJSONObject(sk) ?: continue
+                        val sTitle = so.optString("title").trim()
+                        if (sTitle.isBlank()) continue
+                        val dedupKey = SongMetaAiAnalyzer.normalizedSongNameKey(sTitle)
+                        if (!seenSongNames.add(dedupKey)) continue
+                        fun jArr(k: String): List<String> {
+                            val a = so.optJSONArray(k) ?: return emptyList()
+                            return buildList {
+                                for (idx in 0 until a.length()) {
+                                    a.optString(idx).trim().takeIf { it.isNotBlank() }?.let { add(it) }
+                                }
+                            }
+                        }
+                        tracks.add(
+                            FirebaseSmartPlaylistSong(
+                                songNameKey = dedupKey,
+                                songKey = so.optString("songKey").trim(),
+                                title = sTitle,
+                                album = so.optString("album").trim(),
+                                artist = so.optString("artist").trim(),
+                                year = so.optInt("year", 0),
+                                language = so.optString("language").trim(),
+                                genres = jArr("genres"),
+                                actors = jArr("actors"),
+                                actresses = jArr("actresses"),
+                                musicDirector = so.optString("musicDirector").trim(),
+                                singers = jArr("singers")
+                            )
+                        )
+                    }
+                    if (tracks.isNotEmpty()) {
+                        playlists.add(
+                            FirebaseSmartPlaylist(
+                                category = cat,
+                                slug = slug,
+                                name = name,
+                                songs = tracks,
+                                updatedAtMs = plObj.optLong("updatedAt", 0L)
+                            )
+                        )
+                    }
+                }
+            }
+            playlists
+        }.getOrDefault(emptyList())
     }
 
     /**
@@ -462,7 +766,12 @@ object FirebaseCatalogStore {
      * Pushes ALL locally cached Telegram tracks (with their part 1..N file_ids) into Firebase.
      * Requires OWNER_READ_WRITE mode.
      */
-    suspend fun pushAllTelegramSongsToFirebase(context: Context): FirebaseSyncResult =
+    suspend fun pushAllTelegramSongsToFirebase(
+        context: Context,
+        geminiApiKey: String = "",
+        selectedGeminiModel: String = SmartMetadataScanner.MODEL_AUTO,
+        onProgress: (String) -> Unit = {}
+    ): FirebaseSyncResult =
         withContext(Dispatchers.IO) {
             val cfg = loadConfig(context)
             if (!cfg.isConfigured) {
@@ -476,12 +785,57 @@ object FirebaseCatalogStore {
                 return@withContext FirebaseSyncResult(false, 0, "No Telegram songs synced yet to push.")
             }
 
+            val prefs = context.getSharedPreferences("smart_scan_prefs", Context.MODE_PRIVATE)
+            val effectiveKey = geminiApiKey.trim().ifBlank { SecureKeyVault.getSecret(context, prefs, "gemini_api_key") }
+            val effectiveModel = selectedGeminiModel.ifBlank {
+                prefs.getString("selected_gemini_model", SmartMetadataScanner.MODEL_AUTO) ?: SmartMetadataScanner.MODEL_AUTO
+            }
+
+            val existingEnrichments = loadAllLocalSongEnrichments(context)
             var pushed = 0
+            var organized = 0
             var lastErr = ""
-            for (i in 0 until arr.length()) {
+            val total = arr.length()
+            for (i in 0 until total) {
                 val o = arr.optJSONObject(i) ?: continue
                 val fileId = o.optString("fileId")
                 if (fileId.isBlank()) continue
+                val title = o.optString("title")
+                val artist = o.optString("artist")
+                val albumArtist = o.optString("albumArtist")
+                val album = o.optString("album")
+                val genre = o.optString("genre")
+                val year = o.optInt("year", 0)
+                onProgress("AI organizing & syncing ${i + 1}/$total…")
+
+                val existingMeta = decodeAnalyzedMeta(o) ?: existingEnrichments[enrichmentKey(title, album)]
+                val analyzedMeta = if (existingMeta != null && existingMeta.hasStructuredData) {
+                    existingMeta
+                } else {
+                    runCatching {
+                        SongMetaAiAnalyzer.analyzeSong(
+                            title = title,
+                            artist = artist,
+                            albumArtist = albumArtist,
+                            album = album,
+                            year = year,
+                            genre = genre,
+                            geminiApiKey = effectiveKey,
+                            selectedModel = effectiveModel
+                        )
+                    }.getOrNull()
+                }
+                if (analyzedMeta != null && analyzedMeta.hasStructuredData) {
+                    o.put("genres", JSONArray().apply { analyzedMeta.genres.forEach { put(it) } })
+                    o.put("singers", JSONArray().apply { analyzedMeta.singers.forEach { put(it) } })
+                    o.put("actors", JSONArray().apply { analyzedMeta.actors.forEach { put(it) } })
+                    o.put("actresses", JSONArray().apply { analyzedMeta.actresses.forEach { put(it) } })
+                    if (analyzedMeta.musicDirector.isNotBlank()) o.put("musicDirector", analyzedMeta.musicDirector)
+                    if (analyzedMeta.language.isNotBlank()) o.put("language", analyzedMeta.language)
+                    o.put("aiAnalyzedAt", analyzedMeta.analyzedAtMs)
+                    organized++
+                }
+
                 val chunkArr = o.optJSONArray("chunkFileIds")
                 val chunks = buildList {
                     if (chunkArr != null) {
@@ -496,25 +850,35 @@ object FirebaseCatalogStore {
                     uniqueKey = o.optString("uniqueId").ifBlank { fileId },
                     fileId = fileId,
                     chunkFileIds = chunks,
-                    title = o.optString("title"),
-                    artist = o.optString("artist"),
-                    albumArtist = o.optString("albumArtist"),
-                    album = o.optString("album"),
+                    title = title,
+                    artist = artist,
+                    albumArtist = albumArtist,
+                    album = album,
                     fileName = o.optString("fileName"),
                     mime = o.optString("mime"),
                     sizeBytes = o.optLong("size", 0L),
                     durationMs = o.optLong("durationMs", 0L),
-                    genre = o.optString("genre"),
-                    year = o.optInt("year", 0),
+                    genre = genre,
+                    year = year,
                     thumbFileId = o.optString("thumbFileId"),
-                    artUrl = o.optString("artUrl")
+                    artUrl = o.optString("artUrl"),
+                    analyzedMeta = analyzedMeta
                 )
                 if (ok) pushed++ else lastErr = msg
             }
 
+            // Persist enriched fields back into TelegramChannelStore cache so repeat syncs skip re-analyzing
+            if (organized > 0) {
+                TelegramChannelStore.saveRawCachedTracksArray(context, arr)
+            }
+
             if (pushed > 0) {
                 saveConfig(context, cfg.copy(lastSyncCount = pushed))
-                FirebaseSyncResult(true, pushed, "Published $pushed ${if (pushed == 1) "song" else "songs"} (all part IDs) to Firebase ✓")
+                FirebaseSyncResult(
+                    true,
+                    pushed,
+                    "Synced $pushed ${if (pushed == 1) "song" else "songs"} + $organized AI playlists to Firebase ✓"
+                )
             } else {
                 FirebaseSyncResult(false, 0, lastErr.ifBlank { "Could not publish songs to Firebase" })
             }
@@ -589,9 +953,19 @@ object FirebaseCatalogStore {
                         put("year", o.optInt("year", 0))
                         o.optString("thumbFileId").takeIf { it.isNotBlank() }?.let { put("thumbFileId", it) }
                         o.optString("artUrl").takeIf { it.isNotBlank() }?.let { put("artUrl", it) }
+                        o.optJSONArray("genres")?.let { put("genres", it) }
+                        o.optJSONArray("singers")?.let { put("singers", it) }
+                        o.optJSONArray("actors")?.let { put("actors", it) }
+                        o.optJSONArray("actresses")?.let { put("actresses", it) }
+                        o.optString("musicDirector").takeIf { it.isNotBlank() }?.let { put("musicDirector", it) }
+                        o.optString("language").takeIf { it.isNotBlank() }?.let { put("language", it) }
+                        o.optLong("aiAnalyzedAt", 0L).takeIf { it > 0L }?.let { put("aiAnalyzedAt", it) }
                         put("metadataLocked", true)
                         put("fromFirebase", true)
                     })
+                    decodeAnalyzedMeta(o)?.let { meta ->
+                        saveLocalSongEnrichment(context, o.optString("title"), o.optString("album"), meta)
+                    }
                 }
 
                 val mergedCount = TelegramChannelStore.upsertFirebaseTracks(context, parsedTracks)

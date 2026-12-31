@@ -1303,6 +1303,28 @@ object TelegramChannelStore {
             else -> "audio/mpeg"
         }
 
+        // Pre-upload AI analysis: split singers/artists, lead actors/actresses, music director,
+        // and classify mood/vibe genres BEFORE uploading to Telegram so Firebase + smart playlists
+        // receive accurate structured metadata (never duplicates song names inside playlists).
+        val preAnalyzedMeta: AnalyzedSongMetadata? = if (FirebaseCatalogStore.loadConfig(context).canWrite) {
+            runCatching {
+                val aiPrefs = context.getSharedPreferences("smart_scan_prefs", Context.MODE_PRIVATE)
+                val gKey = SecureKeyVault.getSecret(context, aiPrefs, "gemini_api_key")
+                val gModel = aiPrefs.getString("selected_gemini_model", SmartMetadataScanner.MODEL_AUTO)
+                    ?: SmartMetadataScanner.MODEL_AUTO
+                SongMetaAiAnalyzer.analyzeSong(
+                    title = song.title,
+                    artist = song.artist,
+                    albumArtist = song.albumArtist,
+                    album = song.album,
+                    year = song.year,
+                    genre = song.genre,
+                    geminiApiKey = gKey,
+                    selectedModel = gModel
+                )
+            }.getOrNull()
+        } else null
+
         // Embed the EXACT edited metadata & cover image into the .mp3/.flac file bytes themselves
         // so anyone downloading directly from Telegram (or rejoining chunks) gets the updated tags & cover!
         val taggedFile = if (skipReTag) null else AudioTagEmbedder.createTaggedCopyIfSupported(context, song)
@@ -1329,6 +1351,7 @@ object TelegramChannelStore {
                 existingLabel = upgradeCheck.existingLabel,
                 incomingLabel = upgradeCheck.incomingLabel,
                 explicitArtUrl = explicitArtUrl,
+                analyzedMeta = preAnalyzedMeta,
                 onProgress = onProgress
             )
         }
@@ -1497,13 +1520,22 @@ object TelegramChannelStore {
                         put("addedSec", System.currentTimeMillis() / 1000L)
                         put("genre", song.genre)
                         put("year", song.year)
+                        if (preAnalyzedMeta != null) {
+                            put("genres", JSONArray().apply { preAnalyzedMeta.genres.forEach { put(it) } })
+                            put("singers", JSONArray().apply { preAnalyzedMeta.singers.forEach { put(it) } })
+                            put("actors", JSONArray().apply { preAnalyzedMeta.actors.forEach { put(it) } })
+                            put("actresses", JSONArray().apply { preAnalyzedMeta.actresses.forEach { put(it) } })
+                            if (preAnalyzedMeta.musicDirector.isNotBlank()) put("musicDirector", preAnalyzedMeta.musicDirector)
+                            if (preAnalyzedMeta.language.isNotBlank()) put("language", preAnalyzedMeta.language)
+                            put("aiAnalyzedAt", preAnalyzedMeta.analyzedAtMs)
+                        }
                         put("metadataLocked", true)
                         if (uploadedThumbFid.isNotBlank()) put("thumbFileId", uploadedThumbFid)
                         if (fbArtUrl.isNotBlank()) put("artUrl", fbArtUrl)
                         if (!copiedArtPath.isNullOrBlank()) put("artPath", copiedArtPath)
                     })
                     prefs.edit().putString(KEY_TRACKS_JSON, existingArr.toString()).apply()
-                    // Auto-publish metadata + Telegram file_id + artwork to Firebase when Owner Read/Write mode is enabled!
+                    // Auto-publish metadata + Telegram file_id + artwork + AI smart playlists to Firebase when Owner mode is enabled!
                     runCatching {
                         FirebaseCatalogStore.publishSongRecordSync(
                             context = context,
@@ -1521,7 +1553,8 @@ object TelegramChannelStore {
                             genre = song.genre,
                             year = song.year,
                             thumbFileId = uploadedThumbFid,
-                            artUrl = fbArtUrl
+                            artUrl = fbArtUrl,
+                            analyzedMeta = preAnalyzedMeta
                         )
                     }
                     if (oldToReplace != null) {
@@ -1586,6 +1619,7 @@ object TelegramChannelStore {
         existingLabel: String = "",
         incomingLabel: String = "",
         explicitArtUrl: String = "",
+        analyzedMeta: AnalyzedSongMetadata? = null,
         onProgress: (Int) -> Unit
     ): Pair<Boolean, String> {
         val totalParts = estimateChunkCount(uploadSize)
@@ -1784,13 +1818,22 @@ object TelegramChannelStore {
                 put("addedSec", System.currentTimeMillis() / 1000L)
                 put("genre", song.genre)
                 put("year", song.year)
+                if (analyzedMeta != null) {
+                    put("genres", JSONArray().apply { analyzedMeta.genres.forEach { put(it) } })
+                    put("singers", JSONArray().apply { analyzedMeta.singers.forEach { put(it) } })
+                    put("actors", JSONArray().apply { analyzedMeta.actors.forEach { put(it) } })
+                    put("actresses", JSONArray().apply { analyzedMeta.actresses.forEach { put(it) } })
+                    if (analyzedMeta.musicDirector.isNotBlank()) put("musicDirector", analyzedMeta.musicDirector)
+                    if (analyzedMeta.language.isNotBlank()) put("language", analyzedMeta.language)
+                    put("aiAnalyzedAt", analyzedMeta.analyzedAtMs)
+                }
                 put("metadataLocked", true)
                 if (part1ThumbFid.isNotBlank()) put("thumbFileId", part1ThumbFid)
                 if (fbArtUrl.isNotBlank()) put("artUrl", fbArtUrl)
                 if (!copiedArtPath.isNullOrBlank()) put("artPath", copiedArtPath)
             })
             prefs.edit().putString(KEY_TRACKS_JSON, existingArr.toString()).apply()
-            // Auto-publish metadata + ALL Telegram part file_ids (1..N) + artwork to Firebase when Owner mode is active!
+            // Auto-publish metadata + ALL Telegram part file_ids (1..N) + artwork + AI smart playlists to Firebase!
             runCatching {
                 FirebaseCatalogStore.publishSongRecordSync(
                     context = context,
@@ -1808,7 +1851,8 @@ object TelegramChannelStore {
                     genre = song.genre,
                     year = song.year,
                     thumbFileId = part1ThumbFid,
-                    artUrl = fbArtUrl
+                    artUrl = fbArtUrl,
+                    analyzedMeta = analyzedMeta
                 )
             }
             if (oldToReplace != null) {
@@ -1831,6 +1875,11 @@ object TelegramChannelStore {
         val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getString(KEY_TRACKS_JSON, "[]").orEmpty()
         return runCatching { JSONArray(raw) }.getOrElse { JSONArray() }
+    }
+
+    fun saveRawCachedTracksArray(context: Context, arr: JSONArray) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putString(KEY_TRACKS_JSON, arr.toString()).apply()
     }
 
     /**

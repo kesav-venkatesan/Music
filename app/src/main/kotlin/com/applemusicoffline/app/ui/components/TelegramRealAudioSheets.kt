@@ -518,12 +518,12 @@ fun TelegramBotResultsDrawer(
             )
         }
 
-        // Opaque Frosted Glass Sheet sliding cleanly from bottom
+        // True iOS Apple Music Dark Sheet sliding smoothly from bottom
         AnimatedVisibility(
             visible = expanded,
             enter = slideInVertically(
                 initialOffsetY = { it },
-                animationSpec = spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow)
+                animationSpec = spring(dampingRatio = 0.88f, stiffness = Spring.StiffnessMediumLow)
             ),
             exit = slideOutVertically(
                 targetOffsetY = { it },
@@ -531,28 +531,32 @@ fun TelegramBotResultsDrawer(
             ),
             modifier = Modifier.align(Alignment.BottomCenter)
         ) {
-            val sheetShape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
+            val amSheetTop = Color(0xFF1A1A1D)
+            val amSheetBody = Color(0xFF0B0B0D)
+            val amSeparator = Color(0xFF2C2C2E)
+            val amControlFill = Color(0xFF2C2C2E)
+            val amSegTrack = Color(0xFF1E1E21)
+            val amSegThumb = Color(0xFF48484A)
+            val amLabelSecondary = Color(0xFF8E8E93)
+            val amLabelTertiary = Color(0xFF636366)
+            val sheetShape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
+
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(min = 240.dp, max = 560.dp)
+                    .heightIn(min = 260.dp, max = 590.dp)
                     .offset { IntOffset(0, animatedDragY.roundToInt().coerceAtLeast(0)) }
                     .clip(sheetShape)
                     .background(
                         Brush.verticalGradient(
-                            colors = listOf(GlassSheetTop, GlassSheetMid, GlassSheetBottom)
+                            0.0f to amSheetTop,
+                            0.24f to Color(0xFF111113),
+                            1.0f to amSheetBody
                         )
-                    )
-                    .border(
-                        width = 1.dp,
-                        brush = Brush.verticalGradient(
-                            colors = listOf(GlassSpecular, Color.White.copy(alpha = 0.04f), Color.Transparent)
-                        ),
-                        shape = sheetShape
                     )
                     .navigationBarsPadding()
             ) {
-                // Draggable Top Handle + Header Area (drag down to tuck into bottom dash!)
+                // Draggable Header Area (Apple Music clean borderless layout)
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -569,9 +573,9 @@ fun TelegramBotResultsDrawer(
                             )
                         }
                         .padding(horizontal = 20.dp)
-                        .padding(top = 10.dp, bottom = 12.dp)
+                        .padding(top = 8.dp, bottom = 12.dp)
                 ) {
-                    // Centered Horizontal Grab Dash (tap to tuck away too!)
+                    // Authentic iOS Sheet Grab Handle
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -580,25 +584,25 @@ fun TelegramBotResultsDrawer(
                                 indication = null,
                                 onClick = onMinimize
                             )
-                            .padding(bottom = 12.dp),
+                            .padding(bottom = 14.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Box(
                             modifier = Modifier
-                                .width(42.dp)
+                                .width(36.dp)
                                 .height(4.5.dp)
                                 .clip(CircleShape)
-                                .background(Color.White.copy(alpha = 0.30f))
+                                .background(Color.White.copy(alpha = 0.28f))
                         )
                     }
 
-                    // Apple Music Artwork + Title + Subtitle + tightly grouped Refresh & Close buttons
+                    // Header: Artwork + Title/Meta + Borderless circular Refresh & Close buttons
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        horizontalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
-                        TrackArtGlassTile(artUrl = appleTrack.artworkUrl, sizeDp = 52)
+                        TrackArtGlassTile(artUrl = appleTrack.artworkUrl, sizeDp = 58)
                         Column(
                             modifier = Modifier.weight(1f),
                             verticalArrangement = Arrangement.spacedBy(2.dp)
@@ -606,8 +610,9 @@ fun TelegramBotResultsDrawer(
                             Text(
                                 appleTrack.title,
                                 color = Color.White,
-                                fontSize = 17.sp,
+                                fontSize = 18.5.sp,
                                 fontWeight = FontWeight.Bold,
+                                letterSpacing = (-0.3).sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -621,21 +626,22 @@ fun TelegramBotResultsDrawer(
                             if (metaLine.isNotBlank()) {
                                 Text(
                                     metaLine,
-                                    color = Color(0xFFA8A8B2),
-                                    fontSize = 12.5.sp,
+                                    color = Color(0xFFAEAEB2),
+                                    fontSize = 13.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
-                            Text(
-                                "\"$sentQuery\"",
-                                color = AppleTextSecondary.copy(alpha = 0.72f),
-                                fontSize = 11.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            if (sentQuery.isNotBlank()) {
+                                Text(
+                                    sentQuery,
+                                    color = amLabelTertiary,
+                                    fontSize = 11.5.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
-                        // Tightly grouped Refresh + Close circles (Apple Music header spacing)
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically
@@ -644,8 +650,7 @@ fun TelegramBotResultsDrawer(
                                 modifier = Modifier
                                     .size(32.dp)
                                     .clip(CircleShape)
-                                    .background(Color.White.copy(alpha = 0.09f))
-                                    .border(0.6.dp, GlassHairline, CircleShape)
+                                    .background(amControlFill)
                                     .clickable(enabled = !isLoading, onClick = onRefresh),
                                 contentAlignment = Alignment.Center
                             ) {
@@ -653,13 +658,13 @@ fun TelegramBotResultsDrawer(
                                     CircularProgressIndicator(
                                         color = AppleRed,
                                         strokeWidth = 2.dp,
-                                        modifier = Modifier.size(15.dp)
+                                        modifier = Modifier.size(14.dp)
                                     )
                                 } else {
                                     Icon(
                                         Icons.Rounded.Refresh,
                                         contentDescription = "Refresh bot results",
-                                        tint = Color.White.copy(alpha = 0.90f),
+                                        tint = Color.White.copy(alpha = 0.88f),
                                         modifier = Modifier.size(17.dp)
                                     )
                                 }
@@ -668,118 +673,30 @@ fun TelegramBotResultsDrawer(
                                 modifier = Modifier
                                     .size(32.dp)
                                     .clip(CircleShape)
-                                    .background(Color.White.copy(alpha = 0.09f))
-                                    .border(0.6.dp, GlassHairline, CircleShape)
+                                    .background(amControlFill)
                                     .clickable(onClick = onCloseClear),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
                                     Icons.Rounded.Close,
                                     contentDescription = "Close",
-                                    tint = Color.White.copy(alpha = 0.90f),
-                                    modifier = Modifier.size(17.dp)
-                                )
-                            }
-                        }
-                    }
-
-                    Spacer(Modifier.height(12.dp))
-
-                    // Compact Bot Switcher Dropdown (re-runs the exact same query on the newly selected bot!)
-                    if (availableBots.isNotEmpty() || activeBot.isNotBlank()) {
-                        var botMenuOpen by remember { mutableStateOf(false) }
-                        Box(modifier = Modifier.fillMaxWidth()) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(11.dp))
-                                    .background(Color(0xFF23232A))
-                                    .border(0.6.dp, GlassHairline, RoundedCornerShape(11.dp))
-                                    .clickable { botMenuOpen = true }
-                                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Icon(
-                                    Icons.Rounded.SmartToy,
-                                    contentDescription = null,
-                                    tint = AppleSky,
+                                    tint = Color.White.copy(alpha = 0.88f),
                                     modifier = Modifier.size(16.dp)
                                 )
-                                Text(
-                                    "Bot:",
-                                    color = AppleTextSecondary,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Medium
-                                )
-                                Text(
-                                    "@${activeBot.removePrefix("@")}",
-                                    color = Color.White,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Icon(
-                                    Icons.Rounded.KeyboardArrowDown,
-                                    contentDescription = "Switch bot",
-                                    tint = AppleTextSecondary,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
-                            DropdownMenu(
-                                expanded = botMenuOpen,
-                                onDismissRequest = { botMenuOpen = false },
-                                modifier = Modifier
-                                    .background(Color(0xFF24242B))
-                                    .border(0.6.dp, GlassHairline, RoundedCornerShape(10.dp))
-                            ) {
-                                availableBots.forEach { botName ->
-                                    val clean = botName.removePrefix("@")
-                                    val selected = clean.equals(activeBot.removePrefix("@"), ignoreCase = true)
-                                    DropdownMenuItem(
-                                        text = {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                            ) {
-                                                Text(
-                                                    "@$clean",
-                                                    color = if (selected) AppleSky else Color.White,
-                                                    fontSize = 13.5.sp,
-                                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
-                                                )
-                                                if (selected) {
-                                                    Icon(
-                                                        Icons.Rounded.Check,
-                                                        contentDescription = null,
-                                                        tint = AppleSky,
-                                                        modifier = Modifier.size(15.dp)
-                                                    )
-                                                }
-                                            }
-                                        },
-                                        onClick = {
-                                            botMenuOpen = false
-                                            if (!selected) onSelectBot(clean)
-                                        }
-                                    )
-                                }
                             }
                         }
-                        Spacer(Modifier.height(10.dp))
                     }
 
-                    // Sleek Apple Music Segmented Glass Control: Standard | Hi-Res
+                    Spacer(Modifier.height(14.dp))
+
+                    // Authentic borderless iOS Segmented Control: Standard | Hi-Res
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(13.dp))
-                            .background(GlassSegmentTrack)
-                            .border(0.6.dp, GlassHairline, RoundedCornerShape(13.dp))
-                            .padding(3.dp),
-                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                            .height(34.dp)
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(amSegTrack)
+                            .padding(2.dp)
                     ) {
                         RealAudioQualityMode.entries.forEach { qMode ->
                             val active = activeQualityMode == qMode
@@ -788,67 +705,138 @@ fun TelegramBotResultsDrawer(
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(
-                                        if (active) GlassSegmentThumb else Color.Transparent
-                                    )
-                                    .then(
-                                        if (active) Modifier.border(0.6.dp, GlassSpecular, RoundedCornerShape(10.dp))
-                                        else Modifier
-                                    )
-                                    .clickable { onQualityModeChange(qMode) }
-                                    .padding(vertical = 8.5.dp),
+                                    .fillMaxHeight()
+                                    .clip(RoundedCornerShape(7.dp))
+                                    .background(if (active) amSegThumb else Color.Transparent)
+                                    .clickable { onQualityModeChange(qMode) },
                                 contentAlignment = Alignment.Center
                             ) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
                                 ) {
                                     if (isHiResTab) {
                                         Icon(
                                             Icons.Rounded.GraphicEq,
                                             contentDescription = null,
-                                            tint = if (active) AppleRed else AppleTextSecondary,
-                                            modifier = Modifier.size(14.dp)
+                                            tint = if (active) Color.White else amLabelSecondary,
+                                            modifier = Modifier.size(13.dp)
                                         )
                                     }
+                                    val labelTxt = if (candidates.isNotEmpty()) "${qMode.label} ($count)" else qMode.label
                                     Text(
-                                        qMode.label,
-                                        color = if (active) Color.White else AppleTextSecondary,
-                                        fontSize = 13.5.sp,
-                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium
+                                        labelTxt,
+                                        color = if (active) Color.White else amLabelSecondary,
+                                        fontSize = 13.sp,
+                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                                        maxLines = 1
                                     )
-                                    if (candidates.isNotEmpty()) {
-                                        Box(
-                                            modifier = Modifier
-                                                .clip(CircleShape)
-                                                .background(
-                                                    if (active) Color.White.copy(alpha = 0.14f)
-                                                    else Color.White.copy(alpha = 0.06f)
-                                                )
-                                                .padding(horizontal = 6.dp, vertical = 1.dp)
-                                        ) {
-                                            Text(
-                                                count.toString(),
-                                                color = if (active) Color.White else AppleTextSecondary,
-                                                fontSize = 10.5.sp,
-                                                fontWeight = FontWeight.Bold
+                                }
+                            }
+                        }
+                    }
+
+                    // Compact borderless inline source/bot bar + result count
+                    if (availableBots.isNotEmpty() || activeBot.isNotBlank() || shown.isNotEmpty()) {
+                        Spacer(Modifier.height(10.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            if (availableBots.isNotEmpty() || activeBot.isNotBlank()) {
+                                var botMenuOpen by remember { mutableStateOf(false) }
+                                Box {
+                                    Row(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(Color.White.copy(alpha = 0.08f))
+                                            .clickable { botMenuOpen = true }
+                                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.SmartToy,
+                                            contentDescription = null,
+                                            tint = Color(0xFFAEAEB2),
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                        Text(
+                                            "@${activeBot.removePrefix("@")}",
+                                            color = Color.White,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Icon(
+                                            Icons.Rounded.KeyboardArrowDown,
+                                            contentDescription = "Switch bot",
+                                            tint = amLabelSecondary,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                    }
+                                    DropdownMenu(
+                                        expanded = botMenuOpen,
+                                        onDismissRequest = { botMenuOpen = false },
+                                        modifier = Modifier.background(Color(0xFF242426))
+                                    ) {
+                                        availableBots.forEach { botName ->
+                                            val clean = botName.removePrefix("@")
+                                            val selected = clean.equals(activeBot.removePrefix("@"), ignoreCase = true)
+                                            DropdownMenuItem(
+                                                text = {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                    ) {
+                                                        Text(
+                                                            "@$clean",
+                                                            color = if (selected) AppleRed else Color.White,
+                                                            fontSize = 13.5.sp,
+                                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                                                        )
+                                                        if (selected) {
+                                                            Icon(
+                                                                Icons.Rounded.Check,
+                                                                contentDescription = null,
+                                                                tint = AppleRed,
+                                                                modifier = Modifier.size(15.dp)
+                                                            )
+                                                        }
+                                                    }
+                                                },
+                                                onClick = {
+                                                    botMenuOpen = false
+                                                    if (!selected) onSelectBot(clean)
+                                                }
                                             )
                                         }
                                     }
                                 }
+                            } else {
+                                Spacer(Modifier.width(1.dp))
+                            }
+                            if (shown.isNotEmpty()) {
+                                Text(
+                                    "${shown.size} ${if (shown.size == 1) "match" else "matches"}",
+                                    color = amLabelSecondary,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
                             }
                         }
                     }
                 }
 
-                HorizontalDivider(thickness = 0.5.dp, color = GlassHairline)
+                HorizontalDivider(thickness = 0.5.dp, color = amSeparator)
 
-                // Track List Body
+                // Borderless edge-to-edge Apple Music Track List
                 when {
                     isLoading -> {
                         Box(
-                            modifier = Modifier.fillMaxWidth().height(190.dp),
+                            modifier = Modifier.fillMaxWidth().height(210.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             Column(
@@ -857,8 +845,8 @@ fun TelegramBotResultsDrawer(
                             ) {
                                 CircularProgressIndicator(color = AppleRed, strokeWidth = 2.5.dp)
                                 Text(
-                                    statusText ?: "Searching Telegram bot…",
-                                    color = AppleTextSecondary,
+                                    statusText ?: "Searching bot…",
+                                    color = amLabelSecondary,
                                     fontSize = 13.sp,
                                     textAlign = TextAlign.Center,
                                     modifier = Modifier.padding(horizontal = 24.dp)
@@ -868,7 +856,7 @@ fun TelegramBotResultsDrawer(
                     }
                     shown.isEmpty() -> {
                         Box(
-                            modifier = Modifier.fillMaxWidth().height(170.dp).padding(horizontal = 28.dp),
+                            modifier = Modifier.fillMaxWidth().height(180.dp).padding(horizontal = 28.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             Column(
@@ -878,25 +866,24 @@ fun TelegramBotResultsDrawer(
                                 Icon(
                                     Icons.Rounded.GraphicEq,
                                     contentDescription = null,
-                                    tint = Color.White.copy(alpha = 0.25f),
-                                    modifier = Modifier.size(34.dp)
+                                    tint = Color.White.copy(alpha = 0.22f),
+                                    modifier = Modifier.size(32.dp)
                                 )
                                 Text(
                                     when {
-                                        candidates.isNotEmpty() ->
-                                            "No ${activeQualityMode.label} tracks here"
+                                        candidates.isNotEmpty() -> "No ${activeQualityMode.label} tracks"
                                         !statusText.isNullOrBlank() -> statusText
                                         else -> "No matching results"
                                     },
-                                    color = Color.White.copy(alpha = 0.85f),
-                                    fontSize = 14.5.sp,
+                                    color = Color.White.copy(alpha = 0.88f),
+                                    fontSize = 15.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     textAlign = TextAlign.Center
                                 )
                                 if (candidates.isNotEmpty()) {
                                     Text(
-                                        "Switch the tab above to view the ${candidates.size} results in the other quality.",
-                                        color = AppleTextSecondary,
+                                        "Try the other quality tab above to view ${candidates.size} results.",
+                                        color = amLabelSecondary,
                                         fontSize = 12.5.sp,
                                         textAlign = TextAlign.Center
                                     )
@@ -909,71 +896,26 @@ fun TelegramBotResultsDrawer(
                             state = listState,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(max = 390.dp)
-                                .padding(horizontal = 16.dp, vertical = 12.dp)
+                                .heightIn(max = 420.dp)
                         ) {
-                            item(key = "header_spacer_top") {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 6.dp, vertical = 4.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        if (activeQualityMode == RealAudioQualityMode.HI_RES) "HI-RES & LOSSLESS"
-                                        else "STANDARD QUALITY",
-                                        color = AppleTextSecondary,
-                                        fontSize = 10.5.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        letterSpacing = 0.8.sp
-                                    )
-                                    Text(
-                                        "${shown.size} ${if (shown.size == 1) "match" else "matches"}",
-                                        color = AppleTextSecondary.copy(alpha = 0.75f),
-                                        fontSize = 11.sp
-                                    )
-                                }
-                                Spacer(Modifier.height(6.dp))
-                            }
                             itemsIndexed(shown, key = { _, it -> it.id }) { index, cand ->
-                                val isFirst = index == 0
-                                val isLast = index == shown.lastIndex
-                                val rowShape = RoundedCornerShape(
-                                    topStart = if (isFirst) 18.dp else 0.dp,
-                                    topEnd = if (isFirst) 18.dp else 0.dp,
-                                    bottomStart = if (isLast) 18.dp else 0.dp,
-                                    bottomEnd = if (isLast) 18.dp else 0.dp
+                                val isThisActive = activeCandidateId == cand.id
+                                val isThisLoading = resolvingCandidateId == cand.id || (isThisActive && isPlaybackBuffering)
+                                val isThisPlaying = isThisActive && isPlaybackPlaying
+                                TelegramResultGlassRow(
+                                    index = index + 1,
+                                    cand = cand,
+                                    isPlaying = isThisPlaying,
+                                    isLoading = isThisLoading,
+                                    onPlay = { onPlayCandidate(cand) },
+                                    onDownload = { onDownloadCandidate(cand) }
                                 )
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(rowShape)
-                                        .background(GlassGroupSurface)
-                                        .border(
-                                            width = if (isFirst && isLast) 0.6.dp else 0.dp,
-                                            color = if (isFirst && isLast) GlassHairline else Color.Transparent,
-                                            shape = rowShape
-                                        )
-                                ) {
-                                    val isThisActive = activeCandidateId == cand.id
-                                    val isThisLoading = resolvingCandidateId == cand.id || (isThisActive && isPlaybackBuffering)
-                                    val isThisPlaying = isThisActive && isPlaybackPlaying
-                                    TelegramResultGlassRow(
-                                        index = index + 1,
-                                        cand = cand,
-                                        isPlaying = isThisPlaying,
-                                        isLoading = isThisLoading,
-                                        onPlay = { onPlayCandidate(cand) },
-                                        onDownload = { onDownloadCandidate(cand) }
+                                if (index < shown.lastIndex) {
+                                    HorizontalDivider(
+                                        modifier = Modifier.padding(start = 50.dp, end = 20.dp),
+                                        thickness = 0.5.dp,
+                                        color = amSeparator
                                     )
-                                    if (!isLast) {
-                                        HorizontalDivider(
-                                            modifier = Modifier.padding(start = 52.dp, end = 14.dp),
-                                            thickness = 0.5.dp,
-                                            color = GlassHairline
-                                        )
-                                    }
                                 }
                             }
                             item(key = "bottom_pad") {
@@ -1049,96 +991,71 @@ private fun TelegramResultGlassRow(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onPlay)
-            .padding(horizontal = 14.dp, vertical = 12.dp),
+            .padding(horizontal = 20.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        // Track index column (clean Apple Music album-list alignment)
+        // Track number column (authentic Apple Music alignment)
         Text(
             text = index.toString(),
-            color = AppleTextSecondary.copy(alpha = 0.72f),
-            fontSize = 13.sp,
-            fontWeight = FontWeight.Medium,
+            color = Color(0xFF6E6E73),
+            fontSize = 13.5.sp,
+            fontWeight = FontWeight.Normal,
             textAlign = TextAlign.Center,
-            modifier = Modifier.width(26.dp)
+            modifier = Modifier.width(20.dp)
         )
-        Spacer(Modifier.width(10.dp))
+        Spacer(Modifier.width(12.dp))
 
-        // Crisp 3-line hierarchy: Title / Artist / Quality + Duration + Size + Match %
+        // Clean borderless 2-line Apple Music hierarchy (Title + Artist · Duration · Size · Quality)
         Column(
             modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(2.5.dp)
+            verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             Text(
                 displayTitle,
                 color = if (isPlaying) AppleRed else Color.White,
-                fontSize = 14.5.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Text(
-                displayArtist,
-                color = Color(0xFFA0A0AA),
-                fontSize = 12.sp,
+                fontSize = 15.5.sp,
+                fontWeight = FontWeight.Medium,
+                letterSpacing = (-0.2).sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier.padding(top = 2.dp)
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(5.dp))
-                        .background(
-                            if (isHiRes) Color.White.copy(alpha = 0.11f)
-                            else Color.White.copy(alpha = 0.07f)
-                        )
-                        .border(
-                            0.5.dp,
-                            if (isHiRes) Color.White.copy(alpha = 0.22f) else GlassHairline,
-                            RoundedCornerShape(5.dp)
-                        )
-                        .padding(horizontal = 5.5.dp, vertical = 1.5.dp)
-                ) {
-                    Text(
-                        qualityBadgeLabel,
-                        color = if (isHiRes) Color(0xFFF2F2F7) else Color(0xFFAEAEB2),
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 0.4.sp
+                if (isHiRes) {
+                    Icon(
+                        Icons.Rounded.GraphicEq,
+                        contentDescription = null,
+                        tint = Color(0xFF98989F),
+                        modifier = Modifier.size(12.dp)
                     )
                 }
-                val specs = listOfNotNull(
-                    durLabel.takeIf { it.isNotBlank() },
-                    sizeLabel.takeIf { it.isNotBlank() }
-                ).joinToString(" · ")
-                if (specs.isNotBlank()) {
-                    Text(
-                        specs,
-                        color = AppleTextSecondary.copy(alpha = 0.88f),
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1
-                    )
-                }
+                val subLine = buildList {
+                    add(displayArtist)
+                    if (durLabel.isNotBlank()) add(durLabel)
+                    if (sizeLabel.isNotBlank()) add(sizeLabel)
+                    if (isTrueHiRes) add("Hi-Res")
+                    else if (isHiRes) add("Lossless")
+                }.joinToString(" · ")
+                Text(
+                    subLine,
+                    color = Color(0xFF8E8E93),
+                    fontSize = 12.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         }
 
-        Spacer(Modifier.width(10.dp))
+        Spacer(Modifier.width(12.dp))
 
-        // Refined frosted Play / Pause / Buffering circle
+        // Clean Apple Music circular Play / Pause button (solid accent when active, crisp subtle red circle idle)
         Box(
             modifier = Modifier
-                .size(34.dp)
+                .size(32.dp)
                 .clip(CircleShape)
-                .background(if (isPlaying || isLoading) AppleRed else AppleRed.copy(alpha = 0.16f))
-                .border(
-                    0.6.dp,
-                    if (isPlaying || isLoading) AppleRed else AppleRed.copy(alpha = 0.42f),
-                    CircleShape
-                )
+                .background(if (isPlaying || isLoading) AppleRed else AppleRed.copy(alpha = 0.90f))
                 .clickable(onClick = onPlay),
             contentAlignment = Alignment.Center
         ) {
@@ -1146,33 +1063,32 @@ private fun TelegramResultGlassRow(
                 CircularProgressIndicator(
                     color = Color.White,
                     strokeWidth = 2.dp,
-                    modifier = Modifier.size(16.dp)
+                    modifier = Modifier.size(15.dp)
                 )
             } else {
                 Icon(
                     imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                     contentDescription = if (isPlaying) "Pause" else "Play",
-                    tint = if (isPlaying) Color.White else AppleRed,
-                    modifier = Modifier.size(19.dp)
+                    tint = Color.White,
+                    modifier = Modifier.size(18.dp)
                 )
             }
         }
         Spacer(Modifier.width(8.dp))
 
-        // Refined frosted Download circle (Apple Music style)
+        // Borderless iOS-style circular Download button
         Box(
             modifier = Modifier
-                .size(34.dp)
+                .size(32.dp)
                 .clip(CircleShape)
-                .background(Color.White.copy(alpha = 0.08f))
-                .border(0.6.dp, Color.White.copy(alpha = 0.16f), CircleShape)
+                .background(Color(0xFF2C2C2E))
                 .clickable(onClick = onDownload),
             contentAlignment = Alignment.Center
         ) {
             Icon(
                 Icons.Rounded.ArrowDownward,
                 contentDescription = "Download",
-                tint = Color.White.copy(alpha = 0.88f),
+                tint = Color.White.copy(alpha = 0.90f),
                 modifier = Modifier.size(17.dp)
             )
         }

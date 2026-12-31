@@ -1545,8 +1545,13 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun pushAllTelegramSongsToFirebase() {
         viewModelScope.launch {
-            _ui.update { it.copy(isSyncingFirebase = true, lastFirebaseMessage = "Publishing Telegram songs to Firebase…") }
-            val res = com.applemusicoffline.app.data.FirebaseCatalogStore.pushAllTelegramSongsToFirebase(app)
+            _ui.update { it.copy(isSyncingFirebase = true, lastFirebaseMessage = "AI organizing & publishing songs to Firebase…") }
+            val res = com.applemusicoffline.app.data.FirebaseCatalogStore.pushAllTelegramSongsToFirebase(
+                context = app,
+                geminiApiKey = _ui.value.geminiApiKey,
+                selectedGeminiModel = _ui.value.selectedGeminiModel,
+                onProgress = { msg -> _ui.update { it.copy(lastFirebaseMessage = msg) } }
+            )
             val refreshedCfg = com.applemusicoffline.app.data.FirebaseCatalogStore.loadConfig(app)
             _ui.update {
                 it.copy(
@@ -4875,11 +4880,15 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     aiPlaylistStatusNote = "Analyzing your songs & existing playlists…"
                 )
             }
+            val smartPlaylists = runCatching { com.applemusicoffline.app.data.FirebaseCatalogStore.fetchSmartPlaylists(app) }.getOrDefault(emptyList())
+            val enrichedMap = com.applemusicoffline.app.data.FirebaseCatalogStore.loadAllLocalSongEnrichments(app)
             val result = com.applemusicoffline.app.data.AiPlaylistCurator.curatePlaylists(
                 allSongs = repository.songs.value,
                 existingPlaylists = repository.playlists.value,
                 geminiApiKey = _ui.value.geminiApiKey,
-                selectedModel = _ui.value.selectedGeminiModel
+                selectedModel = _ui.value.selectedGeminiModel,
+                firebaseSmartPlaylists = smartPlaylists,
+                enrichedMetaMap = enrichedMap
             )
             // Pre-fill cached covers immediately so proposals look sharp before network finishes
             val initialProposals = result.proposals.map { p ->
@@ -4946,12 +4955,16 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     aiPlaylistStatusNote = "Creating playlist for \"$clean\"…"
                 )
             }
+            val smartPlaylists = runCatching { com.applemusicoffline.app.data.FirebaseCatalogStore.fetchSmartPlaylists(app) }.getOrDefault(emptyList())
+            val enrichedMap = com.applemusicoffline.app.data.FirebaseCatalogStore.loadAllLocalSongEnrichments(app)
             val result = com.applemusicoffline.app.data.AiPlaylistCurator.curateFromPrompt(
                 userPrompt = clean,
                 allSongs = repository.songs.value,
                 existingPlaylists = repository.playlists.value,
                 geminiApiKey = _ui.value.geminiApiKey,
-                selectedModel = _ui.value.selectedGeminiModel
+                selectedModel = _ui.value.selectedGeminiModel,
+                firebaseSmartPlaylists = smartPlaylists,
+                enrichedMetaMap = enrichedMap
             )
             val chosen = result.proposals.firstOrNull()
             if (chosen == null) {
