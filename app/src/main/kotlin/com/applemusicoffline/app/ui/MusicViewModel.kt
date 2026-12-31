@@ -1524,6 +1524,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             val beforeCount = _ui.value.firebaseConfig.lastSyncCount
             val res = com.applemusicoffline.app.data.FirebaseCatalogStore.syncCatalogFromFirebase(app)
             val refreshedCfg = com.applemusicoffline.app.data.FirebaseCatalogStore.loadConfig(app)
+            val refreshedLinks = com.applemusicoffline.app.data.FirebaseCatalogStore.loadManualDiscoverLinks(app)
             if (res.ok) repository.refreshMetadataOnly()
             val finalMsg = if (uStatus == "denied") {
                 "${res.message} (Enable /users write rule)"
@@ -1533,6 +1534,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             _ui.update {
                 it.copy(
                     firebaseConfig = refreshedCfg,
+                    manualDiscoverLinks = refreshedLinks,
                     isSyncingFirebase = false,
                     lastFirebaseMessage = finalMsg
                 )
@@ -1971,7 +1973,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 displayName = "$safeFileTitle.$ext",
                 albumArtUri = downloadedArtUri ?: localSong.albumArtUri
             )
-            uploadPreparedSongToTelegram(stamped, explicitArtUrl = targetTrack.artworkUrl.orEmpty())
+            uploadPreparedSongToTelegram(stamped, explicitArtUrl = targetTrack.artworkUrl.orEmpty(), forceReplace = true)
         }
     }
 
@@ -2126,13 +2128,17 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 showToast("Could not read selected audio file.")
                 return@launch
             }
-            uploadPreparedSongToTelegram(builtSong, explicitArtUrl = targetTrack.artworkUrl.orEmpty())
+            uploadPreparedSongToTelegram(builtSong, explicitArtUrl = targetTrack.artworkUrl.orEmpty(), forceReplace = true)
         }
     }
 
-    private fun uploadPreparedSongToTelegram(latestSong: Song, explicitArtUrl: String = "") {
+    private fun uploadPreparedSongToTelegram(
+        latestSong: Song,
+        explicitArtUrl: String = "",
+        forceReplace: Boolean = false
+    ) {
         val tgCheck = com.applemusicoffline.app.data.TelegramChannelStore.checkQualityUpgrade(app, latestSong)
-        if (tgCheck.existing != null && !tgCheck.shouldUpgrade) {
+        if (!forceReplace && tgCheck.existing != null && !tgCheck.shouldUpgrade) {
             showToast("Already in Telegram (${tgCheck.existingLabel}) — same or higher quality!")
             return
         }
@@ -2140,8 +2146,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         val estParts = com.applemusicoffline.app.data.TelegramChannelStore.estimateChunkCount(latestSong.sizeBytes)
         _ui.update { it.copy(uploadTargetSong = null, uploadTelegramUpgradeNote = null, isCheckingOneDrive = false, isUploadingToCloud = false) }
         showToast(
-            if (tgCheck.shouldUpgrade) "Upgrading ${tgCheck.existingLabel} → ${tgCheck.incomingLabel}…"
-            else "Saving to Telegram…"
+            when {
+                forceReplace && tgCheck.existing != null -> "Replacing \"${latestSong.title}\" in Telegram…"
+                tgCheck.shouldUpgrade -> "Upgrading ${tgCheck.existingLabel} → ${tgCheck.incomingLabel}…"
+                else -> "Saving to Telegram…"
+            }
         )
         val notifId = uploadNotifIdGen.getAndIncrement()
         val uploadId = "tg_up_${latestSong.id}_$notifId"
@@ -2161,7 +2170,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             val (ok, msg) = com.applemusicoffline.app.data.TelegramChannelStore.uploadSongToTelegram(
                 app,
                 latestSong,
-                explicitArtUrl = explicitArtUrl
+                explicitArtUrl = explicitArtUrl,
+                forceReplace = forceReplace
             ) { pct ->
                 upsertCloudUploadItem(
                     CloudUploadQueueItem(
@@ -2189,6 +2199,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             )
             com.applemusicoffline.app.data.CloudUploadNotifier.showComplete(app, notifId, latestSong.title, "Telegram", ok, msg)
             if (ok) {
+                com.applemusicoffline.app.data.FirebaseCatalogStore.clearAiMatchCache()
                 repository.refreshMetadataOnly()
                 autoClearMatchingRequests(latestSong)
             }
@@ -2627,12 +2638,23 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             showToast("Could not remove track")
             return
         }
+        com.applemusicoffline.app.data.TelegramChannelStore.evictSongStreamCache(app, song)
+        val updatedLinks = com.applemusicoffline.app.data.FirebaseCatalogStore.removeManualDiscoverLinksForCloudRef(
+            context = app,
+            fileId = removed.fileId,
+            songId = removed.songId,
+            uniqueId = removed.uniqueId
+        )
+        _ui.update { it.copy(manualDiscoverLinks = updatedLinks) }
         playback.onSongDeleted(song.id)
         repository.purgeDeletedSong(song.id)
         val fb = _ui.value.firebaseConfig
         if (fb.isConfigured && fb.canWrite && !fb.isImportedMasked) {
             showToast("Deleting \"${song.title}\" from Telegram & Firebase…")
             viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching {
+                    com.applemusicoffline.app.data.TelegramChannelStore.deleteChannelMessagesForRemovedTrack(app, removed.messageIds)
+                }
                 val (fbOk, fbMsg) = com.applemusicoffline.app.data.FirebaseCatalogStore.deleteSongRecordExactSync(
                     context = app,
                     fbKey = removed.fbKey,
@@ -2645,6 +2667,13 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         } else {
+            if (removed.messageIds.isNotEmpty()) {
+                viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                    runCatching {
+                        com.applemusicoffline.app.data.TelegramChannelStore.deleteChannelMessagesForRemovedTrack(app, removed.messageIds)
+                    }
+                }
+            }
             showToast("Removed \"${song.title}\" from Telegram list")
         }
     }

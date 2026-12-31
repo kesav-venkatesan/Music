@@ -380,6 +380,7 @@ object FirebaseCatalogStore {
             conn.disconnect()
             if (code in 200..299) {
                 recordUsage(context, isWrite = true)
+                TelegramChannelStore.markCachedTrackFbKey(context, uniqueKey.ifBlank { safeKey }, safeKey)
                 if (analyzedMeta != null) {
                     runCatching {
                         upsertSongIntoSmartPlaylistsSync(
@@ -911,6 +912,9 @@ object FirebaseCatalogStore {
                 }
                 recordUsage(context, isWrite = false, bytesDownloaded = body.toByteArray(Charsets.UTF_8).size.toLong())
                 if (body.isBlank() || body.trim() == "null") {
+                    TelegramChannelStore.upsertFirebaseTracks(context, emptyList(), pruneMissingFirebaseRows = true)
+                    pruneOrphanManualDiscoverLinks(context)
+                    clearAiMatchCache()
                     saveConfig(context, cfg.copy(lastSyncCount = 0))
                     return@withContext FirebaseSyncResult(true, 0, "Connected — 0 songs in Firebase catalog yet.")
                 }
@@ -968,7 +972,13 @@ object FirebaseCatalogStore {
                     }
                 }
 
-                val mergedCount = TelegramChannelStore.upsertFirebaseTracks(context, parsedTracks)
+                val mergedCount = TelegramChannelStore.upsertFirebaseTracks(
+                    context,
+                    parsedTracks,
+                    pruneMissingFirebaseRows = true
+                )
+                pruneOrphanManualDiscoverLinks(context)
+                clearAiMatchCache()
                 saveConfig(context, cfg.copy(lastSyncCount = mergedCount))
                 FirebaseSyncResult(
                     true,
@@ -1473,6 +1483,53 @@ object FirebaseCatalogStore {
             .putString(KEY_MANUAL_LINKS, obj.toString())
             .apply()
         return updated
+    }
+
+    /** Clears manual Discover links pointing to a deleted cloud song so Play/Insert resets cleanly. */
+    fun removeManualDiscoverLinksForCloudRef(
+        context: Context,
+        fileId: String,
+        songId: Long,
+        uniqueId: String
+    ): Map<String, String> {
+        val refs = buildSet {
+            fileId.trim().takeIf { it.isNotBlank() }?.let { add(it) }
+            if (songId != 0L) add(songId.toString())
+            uniqueId.trim().takeIf { it.isNotBlank() }?.let { add(it) }
+        }
+        val current = loadManualDiscoverLinks(context)
+        val filtered = current.filterValues { it !in refs }
+        if (filtered.size != current.size) {
+            val obj = JSONObject()
+            filtered.forEach { (k, v) -> obj.put(k, v) }
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                .putString(KEY_MANUAL_LINKS, obj.toString())
+                .apply()
+        }
+        clearAiMatchCache()
+        return filtered
+    }
+
+    private fun pruneOrphanManualDiscoverLinks(context: Context) {
+        val current = loadManualDiscoverLinks(context)
+        if (current.isEmpty()) return
+        val liveRefs = mutableSetOf<String>()
+        val arr = TelegramChannelStore.getRawCachedTracksArray(context)
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            o.optString("fileId").trim().takeIf { it.isNotBlank() }?.let { liveRefs.add(it) }
+            o.optString("uniqueId").trim().takeIf { it.isNotBlank() }?.let { liveRefs.add(it) }
+            val oid = o.optLong("id", 0L)
+            if (oid != 0L) liveRefs.add(oid.toString())
+        }
+        val kept = current.filterValues { it in liveRefs }
+        if (kept.size != current.size) {
+            val obj = JSONObject()
+            kept.forEach { (k, v) -> obj.put(k, v) }
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                .putString(KEY_MANUAL_LINKS, obj.toString())
+                .apply()
+        }
     }
 
     private val aiCloudMatchCache = java.util.concurrent.ConcurrentHashMap<String, String>()

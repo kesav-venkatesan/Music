@@ -771,7 +771,10 @@ object TelegramChannelStore {
         val fbKey: String,
         val fileId: String,
         val title: String,
-        val sizeBytes: Long
+        val sizeBytes: Long,
+        val messageIds: List<Long> = emptyList(),
+        val chunkFileIds: List<String> = emptyList(),
+        val album: String = ""
     )
 
     private const val KEY_DELETED_IDS = "deleted_track_ids"
@@ -796,33 +799,126 @@ object TelegramChannelStore {
             .apply()
     }
 
+    /** Clears tombstones when the user intentionally re-uploads / re-inserts a song. */
+    fun removeDeletedIdsForReinsert(context: Context, ids: List<String>) {
+        val toRemove = ids.map { it.trim() }.filter { it.isNotBlank() }.toSet()
+        if (toRemove.isEmpty()) return
+        val set = loadDeletedIds(context)
+        if (set.removeAll(toRemove)) {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_DELETED_IDS, set.joinToString("\n"))
+                .apply()
+        }
+    }
+
+    /** Stamps the authoritative Firebase node key onto an uploaded track so future remote deletions prune cleanly. */
+    fun markCachedTrackFbKey(context: Context, uniqueId: String, fbKey: String) {
+        if (uniqueId.isBlank() || fbKey.isBlank()) return
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val arr = getRawCachedTracksArray(context)
+        var changed = false
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            if (o.optString("uniqueId") == uniqueId || o.optString("fileId") == uniqueId) {
+                o.put("fbKey", fbKey)
+                changed = true
+            }
+        }
+        if (changed) prefs.edit().putString(KEY_TRACKS_JSON, arr.toString()).apply()
+    }
+
+    private fun evictCacheFilesByIds(context: Context, songIds: Set<Long>, fileIds: Set<String>) {
+        val dir = streamCacheDir(context)
+        val prefixes = buildSet {
+            for (sid in songIds) {
+                for (fid in fileIds) {
+                    if (fid.isNotBlank()) add(sanitizeFileKey(sid.toString() + "_" + fid.takeLast(12)))
+                }
+                add(sanitizeFileKey("${sid}_"))
+            }
+        }
+        if (prefixes.isNotEmpty()) {
+            runCatching {
+                dir.listFiles()?.forEach { f ->
+                    if (prefixes.any { p -> f.name.startsWith(p) }) f.delete()
+                }
+            }
+        }
+        fileIds.forEach { if (it.isNotBlank()) invalidateStreamUrl(it) }
+    }
+
+    fun deleteChannelMessagesForRemovedTrack(context: Context, messageIds: List<Long>): Int {
+        if (messageIds.isEmpty()) return 0
+        val cfg = loadConfig(context)
+        val token = cfg.streamBotToken.trim()
+        val channelId = cfg.streamChannelId.trim().replace(" ", "")
+        if (token.isBlank() || channelId.isBlank()) return 0
+        return deleteTelegramMessagesSync(token, channelId, messageIds)
+    }
+
     fun removeCachedSongReturningInfo(context: Context, songId: Long): RemovedTrackInfo? {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val raw = prefs.getString(KEY_TRACKS_JSON, "[]").orEmpty()
         return runCatching {
             val arr = JSONArray(raw)
-            val kept = JSONArray()
-            var removedInfo: RemovedTrackInfo? = null
+            var target: JSONObject? = null
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
-                if (o.optLong("id", 0L) == songId && removedInfo == null) {
+                if (o.optLong("id", 0L) == songId) {
+                    target = o
+                    break
+                }
+            }
+            val t = target ?: return@runCatching null
+            val targetUnique = t.optString("uniqueId").trim()
+            val targetFbKey = t.optString("fbKey").trim()
+            val targetFileId = t.optString("fileId").trim()
+            val msgIds = LinkedHashSet<Long>()
+            val allFileIds = LinkedHashSet<String>()
+            val allSongIds = LinkedHashSet<Long>()
+
+            val kept = JSONArray()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val oid = o.optLong("id", 0L)
+                val ou = o.optString("uniqueId").trim()
+                val ofb = o.optString("fbKey").trim()
+                val ofid = o.optString("fileId").trim()
+                val isCloneOfTarget = oid == songId ||
+                    (targetFileId.isNotBlank() && ofid == targetFileId) ||
+                    (targetUnique.isNotBlank() && ou == targetUnique) ||
+                    (targetFbKey.isNotBlank() && ofb == targetFbKey)
+                if (isCloneOfTarget) {
+                    allSongIds.add(oid)
+                    if (ofid.isNotBlank()) allFileIds.add(ofid)
+                    o.optJSONArray("chunkFileIds")?.let { ca ->
+                        for (c in 0 until ca.length()) ca.optString(c).takeIf { it.isNotBlank() }?.let { allFileIds.add(it) }
+                    }
+                    o.optJSONArray("messageIds")?.let { ma ->
+                        for (m in 0 until ma.length()) ma.optLong(m, 0L).takeIf { it > 0L }?.let { msgIds.add(it) }
+                    }
+                    o.optLong("messageId", 0L).takeIf { it > 0L }?.let { msgIds.add(it) }
                     o.optString("artPath").takeIf { it.isNotBlank() }?.let { runCatching { File(it).delete() } }
-                    removedInfo = RemovedTrackInfo(
-                        songId = songId,
-                        uniqueId = o.optString("uniqueId"),
-                        fbKey = o.optString("fbKey"),
-                        fileId = o.optString("fileId"),
-                        title = o.optString("title"),
-                        sizeBytes = o.optLong("size", 0L)
-                    )
                 } else {
                     kept.put(o)
                 }
             }
-            if (removedInfo != null) {
-                prefs.edit().putString(KEY_TRACKS_JSON, kept.toString()).apply()
-                recordDeletedIds(context, listOf(removedInfo.uniqueId, removedInfo.fbKey, removedInfo.fileId))
-            }
+            prefs.edit().putString(KEY_TRACKS_JSON, kept.toString()).apply()
+            allSongIds.forEach { cancelActiveChunkSession(it) }
+            evictCacheFilesByIds(context, allSongIds, allFileIds)
+            val removedInfo = RemovedTrackInfo(
+                songId = songId,
+                uniqueId = targetUnique,
+                fbKey = targetFbKey,
+                fileId = targetFileId,
+                title = t.optString("title"),
+                sizeBytes = t.optLong("size", 0L),
+                messageIds = msgIds.toList(),
+                chunkFileIds = allFileIds.toList(),
+                album = t.optString("album")
+            )
+            recordDeletedIds(context, listOf(removedInfo.uniqueId, removedInfo.fbKey, removedInfo.fileId))
             removedInfo
         }.getOrNull()
     }
@@ -1229,21 +1325,31 @@ object TelegramChannelStore {
         // 1. Try deleting old message(s) from Telegram Channel (silently ignored if >48h old or no permission!)
         val deletedMsgs = deleteTelegramMessagesSync(token, channelId, oldMatch.messageIds)
 
-        // 2. Remove old lower-quality record from local tracks_json cache
+        // 2. Remove old lower-quality / replaced record(s) from local tracks_json cache
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val arr = getRawCachedTracksArray(context)
         val kept = JSONArray()
+        val oldSongIds = mutableSetOf<Long>()
+        val oldFileIds = mutableSetOf<String>()
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
             val u = o.optString("uniqueId").ifBlank { o.optString("fileId") }
             if (u == oldMatch.uniqueId && u != newUniqueId) {
+                oldSongIds.add(o.optLong("id", 0L))
+                o.optString("fileId").takeIf { it.isNotBlank() }?.let { oldFileIds.add(it) }
+                o.optJSONArray("chunkFileIds")?.let { ca ->
+                    for (c in 0 until ca.length()) ca.optString(c).takeIf { it.isNotBlank() }?.let { oldFileIds.add(it) }
+                }
+                o.optString("artPath").takeIf { it.isNotBlank() }?.let { runCatching { File(it).delete() } }
                 continue
             }
             kept.put(o)
         }
         prefs.edit().putString(KEY_TRACKS_JSON, kept.toString()).apply()
 
-        // 3. Remove old cached stream file(s) so player immediately streams the new higher-quality file
+        // 3. Remove old cached stream file(s) using the EXACT cache naming scheme so player streams the new file!
+        oldSongIds.forEach { cancelActiveChunkSession(it) }
+        evictCacheFilesByIds(context, oldSongIds, oldFileIds)
         runCatching {
             val safeOld = sanitizeFileKey(oldMatch.uniqueId)
             streamCacheDir(context).listFiles()?.forEach { f ->
@@ -1270,6 +1376,7 @@ object TelegramChannelStore {
         song: Song,
         skipReTag: Boolean = false,
         explicitArtUrl: String = "",
+        forceReplace: Boolean = false,
         onProgress: (Int) -> Unit = {}
     ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
         val cfg = loadConfig(context)
@@ -1282,10 +1389,12 @@ object TelegramChannelStore {
             return@withContext false to "Add your Private Channel ID (-100…) in Settings → Telegram first."
         }
         val upgradeCheck = checkQualityUpgrade(context, song)
-        if (upgradeCheck.existing != null && !upgradeCheck.shouldUpgrade) {
+        if (!forceReplace && upgradeCheck.existing != null && !upgradeCheck.shouldUpgrade) {
             return@withContext false to "Already in Telegram (${upgradeCheck.existingLabel}) — same or higher quality."
         }
-        val oldToReplace = if (upgradeCheck.shouldUpgrade) upgradeCheck.existing else null
+        val oldToReplace = if (upgradeCheck.shouldUpgrade || (forceReplace && upgradeCheck.existing != null)) {
+            upgradeCheck.existing
+        } else null
         val rawExt = song.displayName.substringAfterLast('.', "").lowercase()
             .takeIf { it.isNotBlank() && it != "audio" }
             ?: when {
@@ -1493,8 +1602,11 @@ object TelegramChannelStore {
                 var deletedOldMsgs = 0
                 if (fileId.isNotBlank()) {
                     val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    // Clear any previous tombstone + evict stale cache bytes when re-inserting!
+                    removeDeletedIdsForReinsert(context, listOf(uniqueId, fileId))
                     val existingArr = runCatching { JSONArray(prefs.getString(KEY_TRACKS_JSON, "[]")) }.getOrElse { JSONArray() }
                     val stableNegId = -((uniqueId.hashCode().toLong() and 0x7FFFFFFFL) + 10_000L)
+                    evictCacheFilesByIds(context, setOf(stableNegId), setOf(fileId))
                     val copiedArtPath = copyLocalArtToCloudDir(context, song.albumArtUri, uniqueId)
                     val fbArtUrl = explicitArtUrl.ifBlank {
                         if (FirebaseCatalogStore.loadConfig(context).canWrite) {
@@ -1788,8 +1900,10 @@ object TelegramChannelStore {
 
             // Save ONE grouped track into tracks_json so it appears as ONE song everywhere in the app!
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            removeDeletedIdsForReinsert(context, listOf(grpKey) + chunkFileIds)
             val existingArr = runCatching { JSONArray(prefs.getString(KEY_TRACKS_JSON, "[]")) }.getOrElse { JSONArray() }
             val stableNegId = -((grpKey.hashCode().toLong() and 0x7FFFFFFFL) + 10_000L)
+            evictCacheFilesByIds(context, setOf(stableNegId), chunkFileIds.toSet())
             val copiedArtPath = copyLocalArtToCloudDir(context, song.albumArtUri, grpKey)
             val fbArtUrl = explicitArtUrl.ifBlank {
                 if (FirebaseCatalogStore.loadConfig(context).canWrite) {
@@ -1887,20 +2001,56 @@ object TelegramChannelStore {
      * (preserving any locally downloaded artwork/locked overrides!) so they show in Telegram Streams
      * and stream immediately using their stored Telegram part IDs.
      */
-    fun upsertFirebaseTracks(context: Context, firebaseTracks: List<JSONObject>): Int {
+    fun upsertFirebaseTracks(
+        context: Context,
+        firebaseTracks: List<JSONObject>,
+        pruneMissingFirebaseRows: Boolean = false
+    ): Int {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val existingArr = getRawCachedTracksArray(context)
         val deletedIds = loadDeletedIds(context)
         val byKey = linkedMapOf<String, JSONObject>()
         val keyByFileId = hashMapOf<String, String>()
+        val liveFbKeys = mutableSetOf<String>()
+        val liveUniqueIds = mutableSetOf<String>()
+        val liveFileIds = mutableSetOf<String>()
+        for (fb in firebaseTracks) {
+            fb.optString("fbKey").trim().takeIf { it.isNotBlank() }?.let { liveFbKeys.add(it) }
+            fb.optString("uniqueId").trim().takeIf { it.isNotBlank() }?.let { liveUniqueIds.add(it) }
+            fb.optString("fileId").trim().takeIf { it.isNotBlank() }?.let { liveFileIds.add(it) }
+        }
+        val prunedSongIds = mutableSetOf<Long>()
+        val prunedFileIds = mutableSetOf<String>()
         for (i in 0 until existingArr.length()) {
             val o = existingArr.optJSONObject(i) ?: continue
             val k = o.optString("uniqueId").ifBlank { o.optString("fileId") }
+            val fbKey = o.optString("fbKey").trim()
             val fid = o.optString("fileId").trim()
+            val fromFb = o.optBoolean("fromFirebase", false)
+            // Reconcile remote deletions: if a track came from (or was published to) Firebase
+            // and is NO LONGER present in the authoritative /songs.json snapshot, remove the ghost entry!
+            if (pruneMissingFirebaseRows && (fromFb || fbKey.isNotBlank())) {
+                val stillPresent = (fbKey.isNotBlank() && fbKey in liveFbKeys) ||
+                    (k.isNotBlank() && k in liveUniqueIds) ||
+                    (fid.isNotBlank() && fid in liveFileIds)
+                if (!stillPresent) {
+                    prunedSongIds.add(o.optLong("id", 0L))
+                    if (fid.isNotBlank()) prunedFileIds.add(fid)
+                    o.optJSONArray("chunkFileIds")?.let { ca ->
+                        for (c in 0 until ca.length()) ca.optString(c).takeIf { it.isNotBlank() }?.let { prunedFileIds.add(it) }
+                    }
+                    o.optString("artPath").takeIf { it.isNotBlank() }?.let { runCatching { File(it).delete() } }
+                    continue
+                }
+            }
             if (k.isNotBlank()) {
                 byKey[k] = o
                 if (fid.isNotBlank()) keyByFileId[fid] = k
             }
+        }
+        if (prunedSongIds.isNotEmpty()) {
+            prunedSongIds.forEach { cancelActiveChunkSession(it) }
+            evictCacheFilesByIds(context, prunedSongIds, prunedFileIds)
         }
         var addedOrUpdated = 0
         for (fb in firebaseTracks) {
