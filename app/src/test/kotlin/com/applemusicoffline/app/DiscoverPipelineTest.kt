@@ -349,5 +349,14 @@ class DiscoverPipelineTest {
         println("=== EDGE F (Ghilli spacing/spelling) === '${resF.correctedTrack.title}' | summary='${resF.summary}'")
         assertTrue("Edge F failed: '${resF.correctedTrack.title}'", resF.correctedTrack.title.equals("Appadi Podu", true))
         assertTrue("Edge F should report spelling/spacing: ${resF.summary}", resF.summary.contains("Spelling/spacing", true))
+
+        // Case G: Non-working / invalid Gemini key must NEVER return "Verification timed out" or discard Wiki/MB match!
+        val tFakeAi = System.currentTimeMillis()
+        val resG = GlobalMusicClient.verifyAndCorrectTrackWithAi(shiftedDur, "Tamil Tamil Pokkiri", "INVALID_TEST_KEY_12345")
+        val fakeAiMs = System.currentTimeMillis() - tFakeAi
+        println("=== EDGE G (invalid Gemini key fallback, ${fakeAiMs}ms) === '${resG.correctedTrack.title}' | summary='${resG.summary}'")
+        assertTrue("Edge G returned timeout fallback!", !resG.summary.contains("Verification timed out", true))
+        assertTrue("Edge G lost Wikipedia/MB match: ${resG.correctedTrack.title}", resG.correctedTrack.title.contains("Nee Mutham Ondru", true))
+        assertTrue("Edge G took too long: ${fakeAiMs}ms", fakeAiMs < 12_000L)
     }
 }

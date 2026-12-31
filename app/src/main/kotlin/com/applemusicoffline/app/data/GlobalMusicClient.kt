@@ -371,7 +371,7 @@ object GlobalMusicClient {
     private val musicBrainzMissCache = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private val musicBrainzRateLock = Any()
     @Volatile private var lastMusicBrainzCallMs: Long = 0L
-    private const val MB_UA = "AppleMusicOffline/2.4.4 (contact: local@offline.app)"
+    private const val MB_UA = "AppleMusicOffline/2.4.5 (contact: local@offline.app)"
 
     private suspend fun <T> runOnPool(
         executor: java.util.concurrent.ExecutorService,
@@ -2467,6 +2467,7 @@ Query: $query"""
 
     private fun musicBrainzGetJson(url: String): JSONObject? {
         repeat(2) { attempt ->
+            if (Thread.currentThread().isInterrupted) return null
             val waitMs = synchronized(musicBrainzRateLock) {
                 val now = System.currentTimeMillis()
                 val elapsed = now - lastMusicBrainzCallMs
@@ -2481,8 +2482,8 @@ Query: $query"""
             var conn: HttpURLConnection? = null
             try {
                 conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 4500
-                    readTimeout = 6500
+                    connectTimeout = 3000
+                    readTimeout = 4000
                     setRequestProperty("User-Agent", MB_UA)
                     setRequestProperty("Accept", "application/json")
                 }
@@ -2491,8 +2492,8 @@ Query: $query"""
                     val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
                     return JSONObject(body)
                 }
-                if ((code == 503 || code == 429) && attempt == 0) {
-                    try { Thread.sleep(1_300L) } catch (_: InterruptedException) { return null }
+                if ((code == 503 || code == 429) && attempt == 0 && !Thread.currentThread().isInterrupted) {
+                    try { Thread.sleep(900L) } catch (_: InterruptedException) { return null }
                 } else {
                     return null
                 }
@@ -2774,8 +2775,10 @@ Query: $query"""
             }
         }.distinct()
             .sortedWith(
-                compareByDescending<String> { it.contains("2.5") || it.contains("2.0") }
+                compareByDescending<String> { it.contains("flash-lite") }
+                    .thenByDescending { it.contains("gemini-3") || it.contains("gemini-4") }
                     .thenByDescending { it == "gemini-flash-latest" }
+                    .thenByDescending { it.contains("2.5") }
                     .thenBy { it.length }
             )
     }.getOrDefault(emptyList())
@@ -2785,24 +2788,15 @@ Query: $query"""
         userQuery: String,
         geminiApiKey: String,
         selectedGeminiModel: String = SmartMetadataScanner.MODEL_AUTO
-    ): VerifiedTrackResult = runOnPool(
-        executor = personNetExecutor,
-        timeoutMs = 20_000L,
-        fallback = VerifiedTrackResult(
-            correctedTrack = track,
-            language = null,
-            searchQuery = userQuery.trim().ifBlank { track.title },
-            summary = "Verification timed out. Try again.",
-            changed = false,
-            usedAi = false
-        )
-    ) {
+    ): VerifiedTrackResult {
         val cleanAlbum = extractMovieFromAlbumRaw(track.album)
         val cleanInputTitle = normalizeOfficialTrackTitle(stripFromMovieSuffix(track.title, cleanAlbum).ifBlank { track.title.trim() })
         val inputLang = detectCanonicalLang("${track.genre} ${track.album}").ifBlank { "" }
         val movieProbe = PersonMovie(cleanAlbum, track.year, inputLang)
 
-        // Fetch Wikipedia + MusicBrainz (free official public JSON API with exact tracklists, singers & durations!) in parallel
+        // Phase 1: Parallel Wikipedia + MusicBrainz with shared wall-clock budget (max 6.5s).
+        // If Wikipedia already returns tracks, wait at most 1.8s extra grace for MusicBrainz.
+        // Results are NEVER discarded even if Phase 2 (Gemini AI) later times out or fails!
         val (wikiMeta, mbMeta) = if (cleanAlbum.length >= 2) {
             val wikiFut = runCatching {
                 personNetExecutor.submit<WikiMovieMeta> { fetchWikipediaMovieMeta(movieProbe) }
@@ -2812,9 +2806,33 @@ Query: $query"""
                     fetchMusicBrainzMovieMeta(movieProbe, track.musicDirectorHint)
                 }
             }.getOrNull()
-            val w = wikiFut?.let { runCatching { it.get(6_500L, java.util.concurrent.TimeUnit.MILLISECONDS) }.getOrNull() }
-                ?: WikiMovieMeta(null, emptyList(), null)
-            val m = mbFut?.let { runCatching { it.get(7_000L, java.util.concurrent.TimeUnit.MILLISECONDS) }.getOrNull() }
+            val phase1Deadline = System.currentTimeMillis() + 6_500L
+            var wikiDoneWithTracksAt: Long? = null
+            while (System.currentTimeMillis() < phase1Deadline) {
+                val wDone = wikiFut == null || wikiFut.isDone
+                val mDone = mbFut == null || mbFut.isDone
+                if (wDone && mDone) break
+                if (wDone && !mDone) {
+                    val hasWikiTracks = wikiFut?.let { runCatching { it.get().trackEntries.isNotEmpty() }.getOrDefault(false) } == true
+                    if (hasWikiTracks) {
+                        val graceStart = wikiDoneWithTracksAt ?: System.currentTimeMillis().also { wikiDoneWithTracksAt = it }
+                        if (System.currentTimeMillis() - graceStart >= 1_800L) break
+                    }
+                }
+                kotlinx.coroutines.delay(40L)
+            }
+            val w = if (wikiFut != null && wikiFut.isDone) {
+                runCatching { wikiFut.get() }.getOrNull() ?: WikiMovieMeta(null, emptyList(), null)
+            } else {
+                wikiFut?.cancel(true)
+                WikiMovieMeta(null, emptyList(), null)
+            }
+            val m = if (mbFut != null && mbFut.isDone) {
+                runCatching { mbFut.get() }.getOrNull()
+            } else {
+                mbFut?.cancel(true)
+                null
+            }
             w to m
         } else WikiMovieMeta(null, emptyList(), null) to null
 
@@ -2932,22 +2950,32 @@ Query: $query"""
             return if (parts.isNotEmpty()) " [${parts.joinToString(" + ")}]" else ""
         }
 
-        // Fetch live enabled Gemini models directly (zero runBlocking / Dispatchers.IO!)
-        val liveModels = if (geminiApiKey.isNotBlank()) {
-            val kHash = geminiApiKey.trim().hashCode().toString()
-            liveGeminiModelsCache[kHash] ?: fetchLiveGeminiModelsDirect(geminiApiKey)
-                .also { if (it.isNotEmpty()) liveGeminiModelsCache[kHash] = it }
-        } else emptyList()
+        val phase1HadData = bestEntry != null ||
+            wikiMeta.year != null ||
+            wikiMeta.composer != null ||
+            (mbMeta != null && mbMeta.entries.isNotEmpty())
+
+        // Phase 2: Fast Gemini AI cross-check (NEVER blocks on model listing, NEVER discards Phase 1!).
+        val kHash = geminiApiKey.trim().hashCode().toString()
+        val cachedLiveModels = if (geminiApiKey.isNotBlank()) liveGeminiModelsCache[kHash].orEmpty() else emptyList()
+        if (geminiApiKey.isNotBlank() && cachedLiveModels.isEmpty()) {
+            // Warm cache asynchronously for next tap without blocking this request!
+            runCatching {
+                personNetExecutor.execute {
+                    val fetched = fetchLiveGeminiModelsDirect(geminiApiKey)
+                    if (fetched.isNotEmpty()) liveGeminiModelsCache[kHash] = fetched
+                }
+            }
+        }
 
         val modelsToTry = buildList {
             if (selectedGeminiModel.isNotBlank() && selectedGeminiModel != SmartMetadataScanner.MODEL_AUTO) add(selectedGeminiModel)
-            addAll(liveModels.take(3))
+            addAll(cachedLiveModels.take(3))
+            addAll(SmartMetadataScanner.FREE_GEMINI_MODELS.take(3))
             add("gemini-2.5-flash")
-            add("gemini-2.0-flash")
-            addAll(SmartMetadataScanner.FREE_GEMINI_MODELS.take(2))
-        }.distinct().take(4)
+        }.distinct().take(3)
 
-        var lastAiErr: String? = null
+        val lastAiErrRef = java.util.concurrent.atomic.AtomicReference<String?>(null)
         if (geminiApiKey.isNotBlank()) {
             val qText = userQuery.trim().ifBlank { cleanInputTitle }
             val trackListLine = when {
@@ -2987,98 +3015,119 @@ Rules:
 {"title":"...","artist":"...","album":"...","year":2007,"musicDirector":"...","language":"Tamil","searchQuery":"...","note":"short explanation"}
 """.trimIndent()
 
+            val phase2Deadline = System.currentTimeMillis() + 10_000L
             for (model in modelsToTry) {
-                val parsed = runCatching {
-                    val payload = JSONObject().apply {
-                        put("contents", org.json.JSONArray().put(JSONObject().apply {
-                            put("parts", org.json.JSONArray().put(JSONObject().put("text", prompt)))
-                        }))
-                    }.toString()
-                    val conn = (URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=${enc(geminiApiKey.trim())}").openConnection() as HttpURLConnection).apply {
-                        requestMethod = "POST"; doOutput = true; connectTimeout = 5000; readTimeout = 9000
-                        setRequestProperty("Content-Type", "application/json")
+                val remainingMs = phase2Deadline - System.currentTimeMillis()
+                if (remainingMs < 1_200L) {
+                    if (lastAiErrRef.get() == null) lastAiErrRef.set("AI timed out")
+                    break
+                }
+                val budgetMs = minOf(5_500L, remainingMs)
+                val parsed = runOnPool<VerifiedTrackResult?>(personNetExecutor, budgetMs, null) {
+                    runCatching {
+                        val payload = JSONObject().apply {
+                            put("contents", org.json.JSONArray().put(JSONObject().apply {
+                                put("parts", org.json.JSONArray().put(JSONObject().put("text", prompt)))
+                            }))
+                            put("generationConfig", JSONObject().apply {
+                                put("temperature", 0.1)
+                                put("maxOutputTokens", 256)
+                            })
+                        }.toString()
+                        val conn = (URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=${enc(geminiApiKey.trim())}").openConnection() as HttpURLConnection).apply {
+                            requestMethod = "POST"
+                            doOutput = true
+                            connectTimeout = minOf(3_000L, budgetMs).toInt()
+                            readTimeout = minOf(5_000L, budgetMs).toInt()
+                            setRequestProperty("Content-Type", "application/json")
+                        }
+                        OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(payload) }
+                        val code = conn.responseCode
+                        if (code !in 200..299) {
+                            lastAiErrRef.set(if (code == 429) "AI quota reached" else "AI HTTP $code")
+                            conn.disconnect(); return@runCatching null
+                        }
+                        val resp = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                        conn.disconnect()
+                        val text = JSONObject(resp).optJSONArray("candidates")?.optJSONObject(0)
+                            ?.optJSONObject("content")?.optJSONArray("parts")?.optJSONObject(0)
+                            ?.optString("text", "").orEmpty()
+                        val s = text.indexOf('{')
+                        val e = text.lastIndexOf('}')
+                        if (s < 0 || e <= s) return@runCatching null
+                        val o = JSONObject(text.substring(s, e + 1))
+                        val rawAiTitle = normalizeOfficialTrackTitle(o.optString("title", "").trim())
+                            .ifBlank { bestEntry?.title ?: cleanInputTitle }
+                        // Snap AI's spelling/spacing cleanly to the official tracklist entry if it matches phonetically
+                        val snappedEntry = officialEntries.firstOrNull { oe ->
+                            southIndianPhoneticKey(oe.title) == southIndianPhoneticKey(rawAiTitle) &&
+                                oe.title.contains("remix", true) == rawAiTitle.contains("remix", true)
+                        } ?: bestEntry?.takeIf {
+                            rawAiTitle.equals(cleanInputTitle, true) &&
+                                bestScored != null && bestScored.totalScore >= 58 &&
+                                (bestScored.matchedSingers >= 2 || (bestScored.matchedSingers >= 1 && (bestScored.durDiff ?: 999) <= 12))
+                        }
+                        val newTitle = snappedEntry?.title ?: rawAiTitle
+                        val newArtist = o.optString("artist", "").trim()
+                            .ifBlank { snappedEntry?.singers?.takeIf { it.isNotBlank() } ?: track.artist }
+                        val newAlbum = o.optString("album", "").trim().ifBlank { cleanAlbum.ifBlank { track.album } }
+                        val newYear = effectiveYear ?: o.optInt("year", 0).takeIf { it in 1940..2030 } ?: track.year
+                        val newDir = o.optString("musicDirector", "").trim()
+                            .takeIf { it.isNotBlank() && !it.equals("unknown", true) }
+                            ?: effectiveComposer ?: track.musicDirectorHint
+                        val newLang = o.optString("language", "").trim()
+                            .takeIf { it in listOf("Tamil", "Telugu", "Malayalam", "Kannada", "Hindi", "English") }
+                            ?: wikiMeta.language
+                        val rawQ = if (snappedEntry != null && !rawAiTitle.equals(newTitle, true)) {
+                            listOf(newTitle, newAlbum).filter { it.isNotBlank() }.distinctBy { it.lowercase() }.joinToString(" ")
+                        } else {
+                            o.optString("searchQuery", "").trim()
+                                .ifBlank { listOf(newTitle, newAlbum).filter { it.isNotBlank() }.joinToString(" ") }
+                        }
+                        val cleanQ = rawQ.replace(Regex("""\b(${Regex.escape(newAlbum)})\s+\1\b""", RegexOption.IGNORE_CASE), "$1").trim()
+                        val note = o.optString("note", "").trim()
+                        val updated = track.copy(
+                            title = newTitle,
+                            artist = newArtist,
+                            album = newAlbum,
+                            year = newYear,
+                            genre = newLang ?: track.genre,
+                            musicDirectorHint = newDir
+                        )
+                        val changed = updated.title != track.title ||
+                            updated.artist != track.artist ||
+                            updated.album != track.album ||
+                            updated.year != track.year ||
+                            updated.musicDirectorHint != track.musicDirectorHint ||
+                            !cleanQ.equals(qText, ignoreCase = true)
+                        val headline = describeTitleFix(cleanInputTitle, newTitle)
+                        val summary = buildString {
+                            append(headline)
+                            if (newAlbum.isNotBlank()) append(" · $newAlbum")
+                            if (newYear != null) append(" ($newYear)")
+                            append(formatSourcesTag(true, snappedEntry ?: bestEntry))
+                            if (note.isNotBlank() && note.length <= 72) append("\n$note")
+                        }
+                        VerifiedTrackResult(
+                            correctedTrack = updated,
+                            language = newLang,
+                            searchQuery = cleanQ,
+                            summary = summary,
+                            changed = changed,
+                            usedAi = true
+                        )
+                    }.getOrElse { ex ->
+                        lastAiErrRef.set("AI ${ex.javaClass.simpleName}")
+                        null
                     }
-                    OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { it.write(payload) }
-                    val code = conn.responseCode
-                    if (code !in 200..299) {
-                        lastAiErr = if (code == 429) "AI quota reached" else "AI HTTP $code"
-                        conn.disconnect(); return@runCatching null
-                    }
-                    val resp = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                    conn.disconnect()
-                    val text = JSONObject(resp).optJSONArray("candidates")?.optJSONObject(0)
-                        ?.optJSONObject("content")?.optJSONArray("parts")?.optJSONObject(0)
-                        ?.optString("text", "").orEmpty()
-                    val s = text.indexOf('{')
-                    val e = text.lastIndexOf('}')
-                    if (s < 0 || e <= s) return@runCatching null
-                    val o = JSONObject(text.substring(s, e + 1))
-                    val rawAiTitle = normalizeOfficialTrackTitle(o.optString("title", "").trim())
-                        .ifBlank { bestEntry?.title ?: cleanInputTitle }
-                    // Snap AI's spelling/spacing cleanly to the official tracklist entry if it matches phonetically
-                    val snappedEntry = officialEntries.firstOrNull { oe ->
-                        southIndianPhoneticKey(oe.title) == southIndianPhoneticKey(rawAiTitle) &&
-                            oe.title.contains("remix", true) == rawAiTitle.contains("remix", true)
-                    } ?: bestEntry?.takeIf {
-                        rawAiTitle.equals(cleanInputTitle, true) &&
-                            bestScored != null && bestScored.totalScore >= 58 &&
-                            (bestScored.matchedSingers >= 2 || (bestScored.matchedSingers >= 1 && (bestScored.durDiff ?: 999) <= 12))
-                    }
-                    val newTitle = snappedEntry?.title ?: rawAiTitle
-                    val newArtist = o.optString("artist", "").trim()
-                        .ifBlank { snappedEntry?.singers?.takeIf { it.isNotBlank() } ?: track.artist }
-                    val newAlbum = o.optString("album", "").trim().ifBlank { cleanAlbum.ifBlank { track.album } }
-                    val newYear = effectiveYear ?: o.optInt("year", 0).takeIf { it in 1940..2030 } ?: track.year
-                    val newDir = o.optString("musicDirector", "").trim()
-                        .takeIf { it.isNotBlank() && !it.equals("unknown", true) }
-                        ?: effectiveComposer ?: track.musicDirectorHint
-                    val newLang = o.optString("language", "").trim()
-                        .takeIf { it in listOf("Tamil", "Telugu", "Malayalam", "Kannada", "Hindi", "English") }
-                        ?: wikiMeta.language
-                    val rawQ = if (snappedEntry != null && !rawAiTitle.equals(newTitle, true)) {
-                        listOf(newTitle, newAlbum).filter { it.isNotBlank() }.distinctBy { it.lowercase() }.joinToString(" ")
-                    } else {
-                        o.optString("searchQuery", "").trim()
-                            .ifBlank { listOf(newTitle, newAlbum).filter { it.isNotBlank() }.joinToString(" ") }
-                    }
-                    val cleanQ = rawQ.replace(Regex("""\b(${Regex.escape(newAlbum)})\s+\1\b""", RegexOption.IGNORE_CASE), "$1").trim()
-                    val note = o.optString("note", "").trim()
-                    val updated = track.copy(
-                        title = newTitle,
-                        artist = newArtist,
-                        album = newAlbum,
-                        year = newYear,
-                        genre = newLang ?: track.genre,
-                        musicDirectorHint = newDir
-                    )
-                    val changed = updated.title != track.title ||
-                        updated.artist != track.artist ||
-                        updated.album != track.album ||
-                        updated.year != track.year ||
-                        updated.musicDirectorHint != track.musicDirectorHint ||
-                        !cleanQ.equals(qText, ignoreCase = true)
-                    val headline = describeTitleFix(cleanInputTitle, newTitle)
-                    val summary = buildString {
-                        append(headline)
-                        if (newAlbum.isNotBlank()) append(" · $newAlbum")
-                        if (newYear != null) append(" ($newYear)")
-                        append(formatSourcesTag(true, snappedEntry ?: bestEntry))
-                        if (note.isNotBlank() && note.length <= 72) append("\n$note")
-                    }
-                    VerifiedTrackResult(
-                        correctedTrack = updated,
-                        language = newLang,
-                        searchQuery = cleanQ,
-                        summary = summary,
-                        changed = changed,
-                        usedAi = true
-                    )
-                }.getOrNull()
-                if (parsed != null) return@runOnPool parsed
+                }
+                if (parsed != null) return parsed
             }
+            if (lastAiErrRef.get() == null) lastAiErrRef.set("AI timed out")
         }
+        val lastAiErr = lastAiErrRef.get()
 
-        // High-accuracy Wikipedia + MusicBrainz fallback (singers + slight-diff duration + spelling/spacing!)
+        // High-accuracy Wikipedia + MusicBrainz fallback (NEVER discarded on AI timeout!)
         val finalTitle = bestEntry?.title ?: cleanInputTitle
         val finalSingers = bestEntry?.singers?.takeIf { it.isNotBlank() } ?: track.artist
         val finalDir = effectiveComposer ?: track.musicDirectorHint
@@ -3103,16 +3152,16 @@ Rules:
                 val head = describeTitleFix(cleanInputTitle, finalTitle)
                 "$head${if (cleanAlbum.isNotBlank()) " · $cleanAlbum" else ""}${finalYear?.let { " ($it)" } ?: ""}$srcTag"
             }
-            wikiMeta.year != null || effectiveComposer != null ->
-                "Verified: $finalTitle${if (cleanAlbum.isNotBlank()) " · $cleanAlbum" else ""}${finalYear?.let { " ($it)" } ?: ""}$srcTag"
+            phase1HadData ->
+                "Verified: $finalTitle${if (cleanAlbum.isNotBlank()) " · $cleanAlbum" else ""}${finalYear?.let { " ($it)" } ?: ""}$srcTag${lastAiErr?.let { "\n($it)" } ?: ""}"
             geminiApiKey.isBlank() ->
                 "Add a Gemini key in Settings for lyric/alternate-title matching."
             lastAiErr != null ->
-                "$lastAiErr — could not verify automatically."
+                "Could not verify automatically ($lastAiErr) — retry or edit manually."
             else ->
                 "Could not verify automatically — retry or edit manually."
         }
-        VerifiedTrackResult(
+        return VerifiedTrackResult(
             correctedTrack = updated,
             language = finalLang,
             searchQuery = newQuery,
