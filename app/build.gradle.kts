@@ -12,8 +12,8 @@ android {
     applicationId = "com.applemusicoffline.app"
     minSdk = 26
     targetSdk = 36
-    versionCode = 112
-    versionName = "2.4.3"
+    versionCode = 113
+    versionName = "2.4.4"
     ndk {
       abiFilters += setOf("arm64-v8a", "armeabi-v7a")
     }

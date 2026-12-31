@@ -277,4 +277,77 @@ class DiscoverPipelineTest {
         }
         println("\n=== ALL 5 MOVIE TESTS COMPLETE: $totalTracksChecked tracks verified ===")
     }
+
+    @Test
+    fun verifyArtistDurationSpacingAndMusicBrainzEdgeCases() = runBlocking {
+        // Case A: Wrong title ("Tamil Tamil") + slightly shifted duration (281s vs official 292s, -11s!) + artists
+        val shiftedDur = com.applemusicoffline.app.data.GlobalTrack(
+            trackId = 1001L,
+            title = "Tamil Tamil",
+            artist = "Mani Sharma, Ranjith, Shweta Mohan, Pa. Vijay",
+            album = "Pokkiri",
+            collectionId = 0L,
+            year = 2026,
+            genre = "Tamil",
+            durationMs = 281_000L,
+            artworkUrl = null,
+            previewUrl = null,
+            musicDirectorHint = "Mani Sharma"
+        )
+        val resA = GlobalMusicClient.verifyAndCorrectTrackWithAi(shiftedDur, "Tamil Tamil Pokkiri", "")
+        println("=== EDGE A (shifted dur -11s) === '${resA.correctedTrack.title}' | yr=${resA.correctedTrack.year} | artist='${resA.correctedTrack.artist}' | summary='${resA.summary}'")
+        assertTrue("Edge A failed: ${resA.correctedTrack.title}", resA.correctedTrack.title.contains("Nee Mutham Ondru", true))
+        assertTrue("Edge A should report matched title: ${resA.summary}", resA.summary.contains("Matched title", true))
+        assertTrue("Edge A wrong year: ${resA.correctedTrack.year}", resA.correctedTrack.year == 2007)
+
+        // Case B: Missing spaces / spelling issue ("NeeMuthamOndru")
+        val badSpacing = shiftedDur.copy(trackId = 1002L, title = "NeeMuthamOndru", durationMs = 292_000L)
+        val resB = GlobalMusicClient.verifyAndCorrectTrackWithAi(badSpacing, "NeeMuthamOndru Pokkiri", "")
+        println("=== EDGE B (bad spacing) === '${resB.correctedTrack.title}' | summary='${resB.summary}'")
+        assertTrue("Edge B failed spacing fix: '${resB.correctedTrack.title}'", resB.correctedTrack.title.equals("Nee Mutham Ondru", true))
+        assertTrue("Edge B should report spelling/spacing: ${resB.summary}", resB.summary.contains("Spelling/spacing", true))
+
+        // Case C: Single-release album name `Tamil Tamil (From "Pokkiri") - Single`
+        val singleAlbum = shiftedDur.copy(
+            trackId = 1003L,
+            title = "Tamil Tamil (From \"Pokkiri\")",
+            album = "Tamil Tamil (From \"Pokkiri\") - Single",
+            durationMs = 292_000L
+        )
+        val resC = GlobalMusicClient.verifyAndCorrectTrackWithAi(singleAlbum, "Tamil Tamil", "")
+        println("=== EDGE C (single album extraction) === title='${resC.correctedTrack.title}' album='${resC.correctedTrack.album}' summary='${resC.summary}'")
+        assertTrue("Edge C failed album extraction: album='${resC.correctedTrack.album}' title='${resC.correctedTrack.title}'",
+            resC.correctedTrack.album.equals("Pokkiri", true) && resC.correctedTrack.title.contains("Nee Mutham Ondru", true))
+
+        // Case D: Missing duration (0L) — match purely via artists inside movie tracklist
+        val noDur = shiftedDur.copy(trackId = 1004L, durationMs = 0L)
+        val resD = GlobalMusicClient.verifyAndCorrectTrackWithAi(noDur, "Tamil Tamil Pokkiri", "")
+        println("=== EDGE D (no duration, artists only) === '${resD.correctedTrack.title}' | summary='${resD.summary}'")
+        assertTrue("Edge D failed artist-only match: ${resD.correctedTrack.title}", resD.correctedTrack.title.contains("Nee Mutham Ondru", true))
+
+        // Case E: 30s preview duration ignored (must NOT treat 30s as real song length!)
+        val previewDur = shiftedDur.copy(trackId = 1005L, durationMs = 30_000L)
+        val resE = GlobalMusicClient.verifyAndCorrectTrackWithAi(previewDur, "Tamil Tamil Pokkiri", "")
+        println("=== EDGE E (30s preview ignored) === '${resE.correctedTrack.title}' | summary='${resE.summary}'")
+        assertTrue("Edge E failed with 30s preview dur: ${resE.correctedTrack.title}", resE.correctedTrack.title.contains("Nee Mutham Ondru", true))
+
+        // Case F: Spelling/spacing on Ghilli ("Appadipodu" -> "Appadi Podu")
+        val ghilliSp = com.applemusicoffline.app.data.GlobalTrack(
+            trackId = 1006L,
+            title = "Appadipodu",
+            artist = "KK, Anuradha Sriram",
+            album = "Gilli",
+            collectionId = 0L,
+            year = 2004,
+            genre = "Tamil",
+            durationMs = 350_000L,
+            artworkUrl = null,
+            previewUrl = null,
+            musicDirectorHint = "Vidyasagar"
+        )
+        val resF = GlobalMusicClient.verifyAndCorrectTrackWithAi(ghilliSp, "Appadipodu Gilli", "")
+        println("=== EDGE F (Ghilli spacing/spelling) === '${resF.correctedTrack.title}' | summary='${resF.summary}'")
+        assertTrue("Edge F failed: '${resF.correctedTrack.title}'", resF.correctedTrack.title.equals("Appadi Podu", true))
+        assertTrue("Edge F should report spelling/spacing: ${resF.summary}", resF.summary.contains("Spelling/spacing", true))
+    }
 }

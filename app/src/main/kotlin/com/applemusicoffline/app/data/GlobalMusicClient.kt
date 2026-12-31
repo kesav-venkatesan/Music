@@ -340,6 +340,22 @@ object GlobalMusicClient {
         val durationSec: Int? = null
     )
 
+    private data class OfficialTrackEntry(
+        val title: String,
+        val singers: String = "",
+        val lyricist: String = "",
+        val durationSec: Int? = null,
+        val sources: Set<String> = emptySet()
+    )
+
+    private data class MusicBrainzMovieMeta(
+        val releaseId: String,
+        val title: String,
+        val year: Int?,
+        val composer: String?,
+        val entries: List<WikiTrackEntry>
+    )
+
     private data class WikiMovieMeta(
         val composer: String?,
         val trackTitles: List<String>,
@@ -351,6 +367,11 @@ object GlobalMusicClient {
 
     private val liveGeminiModelsCache = java.util.concurrent.ConcurrentHashMap<String, List<String>>()
     private val wikiMovieMetaCache = java.util.concurrent.ConcurrentHashMap<String, WikiMovieMeta>()
+    private val musicBrainzMovieCache = java.util.concurrent.ConcurrentHashMap<String, MusicBrainzMovieMeta>()
+    private val musicBrainzMissCache = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val musicBrainzRateLock = Any()
+    @Volatile private var lastMusicBrainzCallMs: Long = 0L
+    private const val MB_UA = "AppleMusicOffline/2.4.4 (contact: local@offline.app)"
 
     private suspend fun <T> runOnPool(
         executor: java.util.concurrent.ExecutorService,
@@ -2409,6 +2430,307 @@ Query: $query"""
     }
 
     /**
+     * Extracts the true movie name from Apple Music single-release album tags like
+     * `Tamil Tamil (From "Pokkiri") - Single` before falling back to `cleanMovieName`.
+     */
+    private fun extractMovieFromAlbumRaw(rawAlbum: String): String {
+        val fromMatch = Regex("""\bfrom\s+["'“‘]([^"'”’\)\]]+)["'”’]""", RegexOption.IGNORE_CASE).find(rawAlbum)
+            ?: Regex("""[\(\[\{]\s*from\s+([^\)\]\},–—-]+)""", RegexOption.IGNORE_CASE).find(rawAlbum)
+        if (fromMatch != null) {
+            val extracted = SmartMetadataScanner.cleanMovieName(fromMatch.groupValues[1]).trim()
+            if (extracted.length >= 2) return extracted
+        }
+        return SmartMetadataScanner.cleanMovieName(rawAlbum).ifBlank { rawAlbum.trim() }
+    }
+
+    /**
+     * Cleans stray quotes, extra spaces, and normalizes common soundtrack version tags
+     * like `(remix)` -> `(Remix)`, `(theme)` -> `(Theme)`.
+     */
+    private fun normalizeOfficialTrackTitle(raw: String): String {
+        var t = decodeHtmlEntities(raw)
+            .replace("\"", "")
+            .replace('“', ' ')
+            .replace('”', ' ')
+            .replace(Regex("""\s*\(\s*"""), " (")
+            .replace(Regex("""\s*\)\s*"""), ") ")
+            .replace(Regex("""\s+([,;:])"""), "$1")
+            .replace(Regex("""\s+"""), " ")
+            .trim(' ', '-', '–', '—', ',', ';')
+        val tagWords = listOf("remix", "theme", "reprise", "unplugged", "acoustic", "sad", "instrumental", "bit", "duet", "solo")
+        for (w in tagWords) {
+            val cap = w.replaceFirstChar { it.titlecase() }
+            t = t.replace(Regex("""\($w\)""", RegexOption.IGNORE_CASE), "($cap)")
+        }
+        return t
+    }
+
+    private fun musicBrainzGetJson(url: String): JSONObject? {
+        repeat(2) { attempt ->
+            val waitMs = synchronized(musicBrainzRateLock) {
+                val now = System.currentTimeMillis()
+                val elapsed = now - lastMusicBrainzCallMs
+                val gap = 1_150L
+                val sleep = if (elapsed < gap) gap - elapsed else 0L
+                lastMusicBrainzCallMs = now + sleep
+                sleep
+            }
+            if (waitMs > 0L) {
+                try { Thread.sleep(waitMs) } catch (_: InterruptedException) { return null }
+            }
+            var conn: HttpURLConnection? = null
+            try {
+                conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 4500
+                    readTimeout = 6500
+                    setRequestProperty("User-Agent", MB_UA)
+                    setRequestProperty("Accept", "application/json")
+                }
+                val code = conn.responseCode
+                if (code in 200..299) {
+                    val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                    return JSONObject(body)
+                }
+                if ((code == 503 || code == 429) && attempt == 0) {
+                    try { Thread.sleep(1_300L) } catch (_: InterruptedException) { return null }
+                } else {
+                    return null
+                }
+            } catch (_: Throwable) {
+                if (attempt == 1) return null
+            } finally {
+                runCatching { conn?.disconnect() }
+            }
+        }
+        return null
+    }
+
+    /**
+     * Queries MusicBrainz's free official public JSON API (`ws/2/release`) for a movie's
+     * complete tracklist with exact song titles, singer credits, and durations in seconds.
+     */
+    private fun fetchMusicBrainzMovieMeta(
+        movie: PersonMovie,
+        composerHint: String? = null
+    ): MusicBrainzMovieMeta? {
+        val normTitle = southIndianPhoneticKey(movie.title)
+        if (normTitle.length < 2) return null
+        val cacheKey = "$normTitle|${movie.language.lowercase()}|${movie.year ?: 0}"
+        musicBrainzMovieCache[cacheKey]?.let { return it }
+        val missAt = musicBrainzMissCache[cacheKey]
+        if (missAt != null && (System.currentTimeMillis() - missAt) < 5 * 60_000L) return null
+
+        val safeTitle = movie.title.replace("\"", "").trim()
+        val searchUrl = "https://musicbrainz.org/ws/2/release/?query=${enc("release:\"$safeTitle\"")}&fmt=json&limit=12"
+        val searchJson = musicBrainzGetJson(searchUrl) ?: run {
+            musicBrainzMissCache[cacheKey] = System.currentTimeMillis()
+            return null
+        }
+        val releases = searchJson.optJSONArray("releases") ?: run {
+            musicBrainzMissCache[cacheKey] = System.currentTimeMillis()
+            return null
+        }
+
+        val badReleaseRegex = Regex(
+            """\b(?:background\s+score|bgm|karaoke|instrumental|tribute|cover|best\s+of|greatest\s+hits|hits|collection|anthology)\b""",
+            RegexOption.IGNORE_CASE
+        )
+        data class MbCandidate(val id: String, val title: String, val year: Int?, val artist: String, val score: Int)
+        val candidates = mutableListOf<MbCandidate>()
+        for (i in 0 until releases.length()) {
+            val r = releases.optJSONObject(i) ?: continue
+            val id = r.optString("id").trim()
+            val rTitle = r.optString("title").trim()
+            if (id.isBlank() || rTitle.isBlank()) continue
+            val baseTitle = normalizeAlbumTitleForStrictMatch(rTitle)
+            val rPhon = southIndianPhoneticKey(baseTitle)
+            val dice = MassifyCatalogIndex.diceSimilarity(normTitle, rPhon)
+            val titleOk = rPhon == normTitle ||
+                (normTitle.length >= 5 && rPhon.length >= 5 && smallEditDistance(normTitle, rPhon, 2)) ||
+                dice >= 0.72
+            if (!titleOk) continue
+            val trackCount = r.optInt("track-count", 0)
+            val country = r.optString("country", "").uppercase()
+            val relYear = r.optString("date", "").take(4).toIntOrNull()?.takeIf { it in 1940..2030 }
+            val acArr = r.optJSONArray("artist-credit")
+            val artistStr = buildString {
+                if (acArr != null) {
+                    for (j in 0 until acArr.length()) {
+                        val ac = acArr.optJSONObject(j) ?: continue
+                        append(ac.optString("name", ""))
+                        append(ac.optString("joinphrase", ""))
+                    }
+                }
+            }.trim()
+
+            var sc = (dice * 20).toInt()
+            if (rPhon == normTitle) sc += 30
+            if (country == "IN") sc += 20
+            if (rTitle.contains("original motion picture soundtrack", true) || rTitle.contains("soundtrack", true)) sc += 18
+            if (badReleaseRegex.containsMatchIn(rTitle)) sc -= 45
+            if (trackCount >= 4) sc += 14 else if (trackCount >= 2) sc += 6 else if (trackCount == 1) sc -= 18
+            if (movie.year != null && relYear != null) {
+                val diff = relYear - movie.year
+                sc += when {
+                    kotlin.math.abs(diff) <= 1 -> 25
+                    kotlin.math.abs(diff) <= 2 -> 12
+                    diff < -3 -> -20
+                    else -> -5
+                }
+            }
+            if (!composerHint.isNullOrBlank() && albumArtistMatchesDirector(artistStr, composerHint)) {
+                sc += 24
+            }
+            candidates.add(MbCandidate(id, rTitle, relYear, artistStr, sc))
+        }
+
+        val best = candidates.maxByOrNull { it.score } ?: run {
+            musicBrainzMissCache[cacheKey] = System.currentTimeMillis()
+            return null
+        }
+        val detailUrl = "https://musicbrainz.org/ws/2/release/${enc(best.id)}?inc=recordings+artist-credits&fmt=json"
+        val detailJson = musicBrainzGetJson(detailUrl) ?: return null
+        val mediaArr = detailJson.optJSONArray("media") ?: return null
+        val entries = mutableListOf<WikiTrackEntry>()
+        for (mi in 0 until mediaArr.length()) {
+            val tracks = mediaArr.optJSONObject(mi)?.optJSONArray("tracks") ?: continue
+            for (ti in 0 until tracks.length()) {
+                val tr = tracks.optJSONObject(ti) ?: continue
+                val rec = tr.optJSONObject("recording")
+                val rawT = tr.optString("title").ifBlank { rec?.optString("title").orEmpty() }
+                val cleanT = normalizeOfficialTrackTitle(rawT)
+                if (cleanT.length < 2) continue
+                val lenMs = tr.optLong("length", 0L).takeIf { it > 0L } ?: rec?.optLong("length", 0L) ?: 0L
+                val durSec = (lenMs / 1000L).toInt().takeIf { it in 45..1200 }
+                val acArr = tr.optJSONArray("artist-credit") ?: rec?.optJSONArray("artist-credit")
+                val singers = buildString {
+                    if (acArr != null) {
+                        for (j in 0 until acArr.length()) {
+                            val ac = acArr.optJSONObject(j) ?: continue
+                            append(ac.optString("name", ""))
+                            append(ac.optString("joinphrase", ""))
+                        }
+                    }
+                }.replace(Regex("""\s+"""), " ").trim(' ', ',', '&', '/')
+                entries.add(WikiTrackEntry(cleanT, singers, "", durSec))
+            }
+        }
+        if (entries.isEmpty()) return null
+        val meta = MusicBrainzMovieMeta(
+            releaseId = best.id,
+            title = best.title,
+            year = best.year,
+            composer = best.artist.takeIf { it.isNotBlank() && !it.equals("Various Artists", true) },
+            entries = entries
+        )
+        musicBrainzMovieCache[cacheKey] = meta
+        return meta
+    }
+
+    private fun extractDistinctPeopleTokens(raw: String, excludeTokens: Set<String> = emptySet()): Set<String> {
+        if (raw.isBlank()) return emptySet()
+        val rawParts = raw
+            .replace(Regex("""\b(?:and|feat\.?|ft\.?|with)\b""", RegexOption.IGNORE_CASE), ",")
+            .split(Regex("""[,&/;·+]"""))
+        val out = linkedSetOf<String>()
+        for (part in rawParts) {
+            val cleaned = part.lowercase().replace(Regex("""\b[a-z]\.\s*"""), "").trim()
+            val fullKey = southIndianPhoneticKey(part)
+            val mainKey = southIndianPhoneticKey(cleaned)
+            val words = cleaned.split(Regex("""\s+""")).map { southIndianPhoneticKey(it) }.filter { it.length >= 4 }
+            val chosen = when {
+                mainKey.length >= 4 && mainKey !in excludeTokens -> mainKey
+                fullKey.length >= 4 && fullKey !in excludeTokens -> fullKey
+                else -> words.firstOrNull { it !in excludeTokens }
+            }
+            if (chosen != null) out.add(chosen)
+        }
+        return out
+    }
+
+    private fun countMatchingPeople(inputTokens: Set<String>, candidatePeopleRaw: String): Int {
+        if (inputTokens.isEmpty() || candidatePeopleRaw.isBlank()) return 0
+        val candTokens = extractDistinctPeopleTokens(candidatePeopleRaw)
+        val candCompact = southIndianPhoneticKey(candidatePeopleRaw)
+        var hits = 0
+        for (tok in inputTokens) {
+            val matched = candTokens.any { ct ->
+                ct == tok ||
+                    (minOf(ct.length, tok.length) >= 5 && (ct.contains(tok) || tok.contains(ct))) ||
+                    (minOf(ct.length, tok.length) >= 6 && smallEditDistance(ct, tok, 2))
+            } || (tok.length >= 5 && candCompact.contains(tok))
+            if (matched) hits++
+        }
+        return hits
+    }
+
+    /**
+     * Merges Wikipedia and MusicBrainz tracklists into a single authoritative movie tracklist
+     * (keeping Wikipedia's official title/lyricist/casing when available, filling missing
+     * durations, singers, and omitted tracks from MusicBrainz).
+     */
+    private fun mergeMovieTracklists(
+        wikiEntries: List<WikiTrackEntry>,
+        mbEntries: List<WikiTrackEntry>
+    ): List<OfficialTrackEntry> {
+        val merged = wikiEntries.map { w ->
+            OfficialTrackEntry(
+                title = normalizeOfficialTrackTitle(w.title),
+                singers = w.singers.trim(),
+                lyricist = w.lyricist.trim(),
+                durationSec = w.durationSec,
+                sources = setOf("Wikipedia")
+            )
+        }.toMutableList()
+
+        for (mb in mbEntries) {
+            val mbTitle = normalizeOfficialTrackTitle(mb.title)
+            val mbNoRemix = mbTitle.replace(Regex("""\s*\([^)]*remix[^)]*\)""", RegexOption.IGNORE_CASE), "").trim()
+            val mbKey = southIndianPhoneticKey(mbNoRemix)
+            val mbRemix = mbTitle.contains("remix", true)
+            val mbPeople = extractDistinctPeopleTokens(mb.singers)
+
+            val matchIdx = merged.indexOfFirst { ex ->
+                val exRemix = ex.title.contains("remix", true)
+                if (exRemix != mbRemix) return@indexOfFirst false
+                val exNoRemix = ex.title.replace(Regex("""\s*\([^)]*remix[^)]*\)""", RegexOption.IGNORE_CASE), "").trim()
+                val exKey = southIndianPhoneticKey(exNoRemix)
+                val titleMatch = (mbKey.length >= 3 && mbKey == exKey) ||
+                    (mbKey.length >= 5 && exKey.length >= 5 && smallEditDistance(mbKey, exKey, 2)) ||
+                    (MassifyCatalogIndex.diceSimilarity(mbKey, exKey) >= 0.78)
+                if (titleMatch) return@indexOfFirst true
+
+                val singerOverlap = countMatchingPeople(mbPeople, ex.singers)
+                val durClose = mb.durationSec != null && ex.durationSec != null &&
+                    kotlin.math.abs(mb.durationSec - ex.durationSec) <= 10
+                (singerOverlap >= 2 && durClose) ||
+                    (singerOverlap >= 1 && mb.durationSec != null && ex.durationSec != null &&
+                        kotlin.math.abs(mb.durationSec - ex.durationSec) <= 4)
+            }
+
+            if (matchIdx >= 0) {
+                val ex = merged[matchIdx]
+                merged[matchIdx] = ex.copy(
+                    singers = ex.singers.ifBlank { mb.singers.trim() },
+                    durationSec = ex.durationSec ?: mb.durationSec,
+                    sources = ex.sources + "MusicBrainz"
+                )
+            } else {
+                merged.add(
+                    OfficialTrackEntry(
+                        title = mbTitle,
+                        singers = mb.singers.trim(),
+                        lyricist = "",
+                        durationSec = mb.durationSec,
+                        sources = setOf("MusicBrainz")
+                    )
+                )
+            }
+        }
+        return merged
+    }
+
+    /**
      * Verifies and corrects a song's title, singers, movie/album, music director, year, language,
      * and Telegram bot search query using the movie's official Wikipedia tracklist + Gemini AI.
      * Handles lyric-line / alternate Apple Music titles (e.g. inside "Pokkiri" resolving to the
@@ -2475,67 +2797,140 @@ Query: $query"""
             usedAi = false
         )
     ) {
-        val cleanAlbum = SmartMetadataScanner.cleanMovieName(track.album).ifBlank { track.album.trim() }
-        val cleanInputTitle = stripFromMovieSuffix(track.title, cleanAlbum).ifBlank { track.title.trim() }
+        val cleanAlbum = extractMovieFromAlbumRaw(track.album)
+        val cleanInputTitle = normalizeOfficialTrackTitle(stripFromMovieSuffix(track.title, cleanAlbum).ifBlank { track.title.trim() })
         val inputLang = detectCanonicalLang("${track.genre} ${track.album}").ifBlank { "" }
-        val wikiMeta = if (cleanAlbum.length >= 2) {
-            fetchWikipediaMovieMeta(PersonMovie(cleanAlbum, track.year, inputLang))
-        } else WikiMovieMeta(null, emptyList(), null)
+        val movieProbe = PersonMovie(cleanAlbum, track.year, inputLang)
+
+        // Fetch Wikipedia + MusicBrainz (free official public JSON API with exact tracklists, singers & durations!) in parallel
+        val (wikiMeta, mbMeta) = if (cleanAlbum.length >= 2) {
+            val wikiFut = runCatching {
+                personNetExecutor.submit<WikiMovieMeta> { fetchWikipediaMovieMeta(movieProbe) }
+            }.getOrNull()
+            val mbFut = runCatching {
+                personNetExecutor.submit<MusicBrainzMovieMeta?> {
+                    fetchMusicBrainzMovieMeta(movieProbe, track.musicDirectorHint)
+                }
+            }.getOrNull()
+            val w = wikiFut?.let { runCatching { it.get(6_500L, java.util.concurrent.TimeUnit.MILLISECONDS) }.getOrNull() }
+                ?: WikiMovieMeta(null, emptyList(), null)
+            val m = mbFut?.let { runCatching { it.get(7_000L, java.util.concurrent.TimeUnit.MILLISECONDS) }.getOrNull() }
+            w to m
+        } else WikiMovieMeta(null, emptyList(), null) to null
+
+        val officialEntries = mergeMovieTracklists(wikiMeta.trackEntries, mbMeta?.entries.orEmpty())
+        val effectiveYear = wikiMeta.year ?: mbMeta?.year ?: track.year
+        val effectiveComposer = wikiMeta.composer ?: mbMeta?.composer ?: track.musicDirectorHint
+        val effectiveSources = buildList {
+            if (wikiMeta.trackEntries.isNotEmpty() || wikiMeta.year != null || wikiMeta.composer != null) add("Wikipedia")
+            if (mbMeta != null && mbMeta.entries.isNotEmpty()) add("MusicBrainz")
+        }
 
         // Check Remix on RAW title BEFORE stripping "(Remix / From ...)"!
         val wantsRemix = track.title.contains("remix", true) || userQuery.contains("remix", true)
         val inputTitleNoRemix = cleanInputTitle.replace(Regex("""\s*\([^)]*remix[^)]*\)""", RegexOption.IGNORE_CASE), "").trim()
 
-        val artistTokens = track.artist.lowercase()
-            .split(Regex("""[,&/;·]"""))
-            .map { southIndianPhoneticKey(it) }
-            .filter { it.length >= 3 && !it.contains("various") }
+        val composerExclude = effectiveComposer?.let { extractDistinctPeopleTokens(it) }.orEmpty()
+        val rawArtistTokens = extractDistinctPeopleTokens(track.artist)
+        val singerTokens = rawArtistTokens.filterNot { it in composerExclude }.toSet().ifEmpty { rawArtistTokens }
         val queryPhon = southIndianPhoneticKey(userQuery.ifBlank { inputTitleNoRemix })
         val titlePhon = southIndianPhoneticKey(inputTitleNoRemix)
         val titleWords = inputTitleNoRemix.lowercase().split(Regex("""\s+""")).map { southIndianPhoneticKey(it) }.filter { it.length >= 3 }
-        val inputDurSec = (track.durationMs / 1000L).toInt().takeIf { it in 30..1200 }
+        // Ignore 30s demo preview lengths; only compare real full song durations (45s..20m)
+        val inputDurSec = (track.durationMs / 1000L).toInt().takeIf { it in 45..1200 }
 
-        fun scoreWikiEntry(e: WikiTrackEntry): Int {
-            var sc = 0
+        data class ScoredOfficial(
+            val entry: OfficialTrackEntry,
+            val totalScore: Int,
+            val titleScore: Int,
+            val matchedSingers: Int,
+            val durDiff: Int?
+        )
+
+        fun scoreOfficialEntry(e: OfficialTrackEntry): ScoredOfficial {
             val rawEntryNoRemix = e.title.replace(Regex("""\s*\([^)]*remix[^)]*\)""", RegexOption.IGNORE_CASE), "").trim()
             val wk = southIndianPhoneticKey(rawEntryNoRemix)
             val entryWords = rawEntryNoRemix.lowercase().split(Regex("""\s+""")).map { southIndianPhoneticKey(it) }.filter { it.length >= 3 }
             val dice = MassifyCatalogIndex.diceSimilarity(wk, titlePhon)
 
-            if (wk.length >= 3 && (wk == titlePhon || wk == queryPhon)) sc += 50
-            else if (wk.length >= 4 && titlePhon.length >= 4 && (wk.contains(titlePhon) || titlePhon.contains(wk))) sc += 32
-            else if (wk.length >= 6 && titlePhon.length >= 6 && smallEditDistance(wk, titlePhon, 2)) sc += 30
-            else if (dice >= 0.55) sc += (dice * 35).toInt()
-
+            var titleScore = 0
+            if (wk.length >= 3 && (wk == titlePhon || wk == queryPhon)) titleScore += 52
+            else if (wk.length >= 4 && titlePhon.length >= 4 && (wk.contains(titlePhon) || titlePhon.contains(wk))) titleScore += 32
+            else if (wk.length >= 6 && titlePhon.length >= 6 && smallEditDistance(wk, titlePhon, 2)) titleScore += 30
+            else if (dice >= 0.55) titleScore += (dice * 35).toInt()
             val wordHits = titleWords.count { tw -> entryWords.any { ew -> ew == tw || (minOf(ew.length, tw.length) >= 4 && (ew.contains(tw) || tw.contains(ew))) } }
-            sc += wordHits * 10
+            titleScore += wordHits * 10
 
-            val entrySingerPhon = southIndianPhoneticKey(e.singers)
-            val entryLyricPhon = southIndianPhoneticKey(e.lyricist)
-            val entryAllPeople = "$entrySingerPhon $entryLyricPhon"
-            val matchedPeople = artistTokens.count { tok ->
-                tok.length >= 4 && (entrySingerPhon.contains(tok) || entryLyricPhon.contains(tok) || entryAllPeople.contains(tok))
+            val matchedSingers = countMatchingPeople(singerTokens, e.singers)
+            val matchedLyricists = if (e.lyricist.isNotBlank()) countMatchingPeople(singerTokens, e.lyricist) else 0
+            val peopleScore = (matchedSingers * 24) + (matchedLyricists * 14)
+
+            val durDiff = if (e.durationSec != null && inputDurSec != null) kotlin.math.abs(e.durationSec - inputDurSec) else null
+            val durScore = when {
+                durDiff == null -> 0
+                durDiff <= 5 -> 36
+                durDiff <= 12 -> 26
+                durDiff <= 22 -> 14
+                durDiff <= 32 -> 6
+                durDiff > 50 -> -14
+                else -> 0
             }
-            sc += matchedPeople * 22
 
             val isRemixRow = e.title.contains("remix", true)
-            val durExact = e.durationSec != null && inputDurSec != null && kotlin.math.abs(e.durationSec - inputDurSec) <= 6
-            if (e.durationSec != null && inputDurSec != null) {
-                val diff = kotlin.math.abs(e.durationSec - inputDurSec)
-                if (diff <= 6) sc += 32
-                else if (diff <= 14) sc += 18
-                else if (diff <= 25) sc += 8
+            val durExact = durDiff != null && durDiff <= 6
+            val versionScore = when {
+                isRemixRow && wantsRemix -> 28
+                isRemixRow && !wantsRemix && !durExact -> -22
+                !isRemixRow && wantsRemix -> -12
+                else -> 0
             }
-            if (isRemixRow && wantsRemix) sc += 28
-            else if (isRemixRow && !wantsRemix && !durExact) sc -= 20
-            else if (!isRemixRow && wantsRemix) sc -= 12
-            return sc
+            return ScoredOfficial(
+                entry = e,
+                totalScore = titleScore + peopleScore + durScore + versionScore,
+                titleScore = titleScore,
+                matchedSingers = matchedSingers,
+                durDiff = durDiff
+            )
         }
-        val bestWikiEntry = wikiMeta.trackEntries
-            .map { it to scoreWikiEntry(it) }
-            .filter { it.second >= 22 }
-            .maxByOrNull { it.second }
-            ?.first
+
+        val rankedOfficial = officialEntries.map(::scoreOfficialEntry).sortedByDescending { it.totalScore }
+        val topCandidate = rankedOfficial.firstOrNull()
+        val runnerUp = rankedOfficial.getOrNull(1)
+        val bestScored = topCandidate?.takeIf { cand ->
+            val strongTitleMatch = cand.titleScore >= 28 && cand.totalScore >= 32
+            val strongArtistDurMatch =
+                (cand.matchedSingers >= 2 && cand.totalScore >= 44) ||
+                    (cand.matchedSingers >= 1 && (cand.durDiff ?: 999) <= 15 && cand.totalScore >= 42 &&
+                        (runnerUp == null || cand.totalScore - runnerUp.totalScore >= 10))
+            strongTitleMatch || strongArtistDurMatch
+        }
+        val bestEntry = bestScored?.entry
+
+        fun describeTitleFix(inputT: String, outT: String): String {
+            if (inputT.equals(outT, ignoreCase = false)) return "Verified"
+            val inPhon = southIndianPhoneticKey(inputT)
+            val outPhon = southIndianPhoneticKey(outT)
+            val dice = MassifyCatalogIndex.diceSimilarity(inPhon, outPhon)
+            return if (inPhon == outPhon || dice >= 0.80) {
+                "Spelling/spacing: $inputT → $outT"
+            } else {
+                "Matched title: $inputT → $outT"
+            }
+        }
+
+        fun formatSourcesTag(usedAiFlag: Boolean, entry: OfficialTrackEntry?): String {
+            val parts = buildList {
+                if (usedAiFlag) add("AI")
+                when {
+                    entry != null && entry.sources.isNotEmpty() -> {
+                        if ("Wikipedia" in entry.sources) add("Wikipedia")
+                        if ("MusicBrainz" in entry.sources) add("MusicBrainz")
+                    }
+                    else -> addAll(effectiveSources)
+                }
+            }.distinct()
+            return if (parts.isNotEmpty()) " [${parts.joinToString(" + ")}]" else ""
+        }
 
         // Fetch live enabled Gemini models directly (zero runBlocking / Dispatchers.IO!)
         val liveModels = if (geminiApiKey.isNotBlank()) {
@@ -2556,34 +2951,38 @@ Query: $query"""
         if (geminiApiKey.isNotBlank()) {
             val qText = userQuery.trim().ifBlank { cleanInputTitle }
             val trackListLine = when {
-                wikiMeta.trackEntries.isNotEmpty() -> wikiMeta.trackEntries.joinToString("\n") { e ->
-                    "  - ${e.title} | singers: ${e.singers.ifBlank { "?" }} | lyrics: ${e.lyricist.ifBlank { "?" }} | len: ${e.durationSec?.let { "${it / 60}:${(it % 60).toString().padStart(2, '0')}" } ?: "?"}"
+                officialEntries.isNotEmpty() -> officialEntries.joinToString("\n") { e ->
+                    "  - ${e.title} | singers: ${e.singers.ifBlank { "?" }} | lyrics: ${e.lyricist.ifBlank { "?" }} | len: ${e.durationSec?.let { "${it / 60}:${(it % 60).toString().padStart(2, '0')}" } ?: "?"} | src: ${e.sources.joinToString("+")}"
                 }
                 wikiMeta.trackTitles.isNotEmpty() -> wikiMeta.trackTitles.joinToString(", ")
                 else -> "(not available)"
             }
             val prompt = """
 You are verifying an Indian/global movie song for a Telegram music bot search.
-Check whether the user's query or Apple Music title is a partial title, alternate spelling, transliteration, or lyric line instead of the official movie soundtrack title.
-Use the movie/playlist name, singers, lyricist, duration, and Wikipedia tracklist below to identify the EXACT official song!
+Compare the Apple Music song against the official movie tracklist below by checking:
+1) Artists / singers (ignore composer/lyricist differences or slight spelling variations like Shweta vs Swetha)
+2) Duration (may differ slightly by ±15 seconds)
+3) Spelling, word spacing, and capitalization (e.g. "Appadipodu" -> "Appadi Podu", "NeeMuthamOndru" -> "Nee Mutham Ondru")
+4) Alternate, partial, or lyric-line titles (e.g. "Tamil Tamil" with Ranjith & Shweta Mohan from Pokkiri -> "Nee Mutham Ondru")
 
 Input:
 - User query: "$qText"
 - Apple Music title: "$cleanInputTitle" (raw: "${track.title}")
 - Movie / Playlist: "$cleanAlbum"
 - Current artist / singers / lyricist: "${track.artist}"
-- Current music director: "${track.musicDirectorHint ?: wikiMeta.composer ?: "unknown"}"
-- Current year: "${track.year ?: "unknown"}" (Wikipedia year: "${wikiMeta.year ?: "unknown"}")
+- Current music director: "${effectiveComposer ?: "unknown"}"
+- Current year: "${track.year ?: "unknown"}" (Official year: "${effectiveYear ?: "unknown"}")
 - Duration: "${inputDurSec?.let { "${it / 60}:${(it % 60).toString().padStart(2, '0')}" } ?: "unknown"}"
-- Official Wikipedia composer: "${wikiMeta.composer ?: "unknown"}"
-- Official Wikipedia language: "${wikiMeta.language ?: "unknown"}"
-- Official Wikipedia tracklist:
+- Official composer: "${effectiveComposer ?: "unknown"}"
+- Official language: "${wikiMeta.language ?: "unknown"}"
+- Official movie tracklist (Wikipedia + MusicBrainz):
 $trackListLine
 
 Rules:
-- If the singers, lyricist, duration, or lyric line match a specific official song from this movie, replace title with that EXACT official soundtrack title (e.g. if Apple Music has "Tamil Tamil" with Ranjith & Shweta Mohan from Pokkiri, the official title is "Nee Mutham Ondru"!).
-- Use the real movie release year (e.g. 2007 for Pokkiri, NOT a 2026 digital re-release date).
-- Build `searchQuery`: clean short Telegram bot query containing the official song title + movie name ONCE (no "From", no duplicate movie name, no "OST").
+- Compare artists & duration against the official movie tracklist; replace the title with the EXACT official soundtrack title (correct spelling, word spacing, and Remix/Theme tag if matching).
+- Replace artist with the official singer list if cleaner.
+- Use the real movie release year (NOT a 2026 digital re-release date).
+- Build `searchQuery`: clean short Telegram bot query with the official song title + movie name ONCE (no "From", no duplicate movie name, no "OST").
 - Return ONLY a raw JSON object with no markdown:
 {"title":"...","artist":"...","album":"...","year":2007,"musicDirector":"...","language":"Tamil","searchQuery":"...","note":"short explanation"}
 """.trimIndent()
@@ -2614,18 +3013,34 @@ Rules:
                     val e = text.lastIndexOf('}')
                     if (s < 0 || e <= s) return@runCatching null
                     val o = JSONObject(text.substring(s, e + 1))
-                    val newTitle = o.optString("title", "").trim().ifBlank { bestWikiEntry?.title ?: cleanInputTitle }
-                    val newArtist = o.optString("artist", "").trim().ifBlank { bestWikiEntry?.singers?.takeIf { it.isNotBlank() } ?: track.artist }
+                    val rawAiTitle = normalizeOfficialTrackTitle(o.optString("title", "").trim())
+                        .ifBlank { bestEntry?.title ?: cleanInputTitle }
+                    // Snap AI's spelling/spacing cleanly to the official tracklist entry if it matches phonetically
+                    val snappedEntry = officialEntries.firstOrNull { oe ->
+                        southIndianPhoneticKey(oe.title) == southIndianPhoneticKey(rawAiTitle) &&
+                            oe.title.contains("remix", true) == rawAiTitle.contains("remix", true)
+                    } ?: bestEntry?.takeIf {
+                        rawAiTitle.equals(cleanInputTitle, true) &&
+                            bestScored != null && bestScored.totalScore >= 58 &&
+                            (bestScored.matchedSingers >= 2 || (bestScored.matchedSingers >= 1 && (bestScored.durDiff ?: 999) <= 12))
+                    }
+                    val newTitle = snappedEntry?.title ?: rawAiTitle
+                    val newArtist = o.optString("artist", "").trim()
+                        .ifBlank { snappedEntry?.singers?.takeIf { it.isNotBlank() } ?: track.artist }
                     val newAlbum = o.optString("album", "").trim().ifBlank { cleanAlbum.ifBlank { track.album } }
-                    val newYear = wikiMeta.year ?: o.optInt("year", 0).takeIf { it in 1940..2030 } ?: track.year
+                    val newYear = effectiveYear ?: o.optInt("year", 0).takeIf { it in 1940..2030 } ?: track.year
                     val newDir = o.optString("musicDirector", "").trim()
                         .takeIf { it.isNotBlank() && !it.equals("unknown", true) }
-                        ?: wikiMeta.composer ?: track.musicDirectorHint
+                        ?: effectiveComposer ?: track.musicDirectorHint
                     val newLang = o.optString("language", "").trim()
                         .takeIf { it in listOf("Tamil", "Telugu", "Malayalam", "Kannada", "Hindi", "English") }
                         ?: wikiMeta.language
-                    val rawQ = o.optString("searchQuery", "").trim()
-                        .ifBlank { listOf(newTitle, newAlbum).filter { it.isNotBlank() }.joinToString(" ") }
+                    val rawQ = if (snappedEntry != null && !rawAiTitle.equals(newTitle, true)) {
+                        listOf(newTitle, newAlbum).filter { it.isNotBlank() }.distinctBy { it.lowercase() }.joinToString(" ")
+                    } else {
+                        o.optString("searchQuery", "").trim()
+                            .ifBlank { listOf(newTitle, newAlbum).filter { it.isNotBlank() }.joinToString(" ") }
+                    }
                     val cleanQ = rawQ.replace(Regex("""\b(${Regex.escape(newAlbum)})\s+\1\b""", RegexOption.IGNORE_CASE), "$1").trim()
                     val note = o.optString("note", "").trim()
                     val updated = track.copy(
@@ -2642,11 +3057,12 @@ Rules:
                         updated.year != track.year ||
                         updated.musicDirectorHint != track.musicDirectorHint ||
                         !cleanQ.equals(qText, ignoreCase = true)
+                    val headline = describeTitleFix(cleanInputTitle, newTitle)
                     val summary = buildString {
-                        append(if (changed) "Updated: " else "Verified: ")
-                        append(newTitle)
+                        append(headline)
                         if (newAlbum.isNotBlank()) append(" · $newAlbum")
                         if (newYear != null) append(" ($newYear)")
+                        append(formatSourcesTag(true, snappedEntry ?: bestEntry))
                         if (note.isNotBlank() && note.length <= 72) append("\n$note")
                     }
                     VerifiedTrackResult(
@@ -2662,11 +3078,11 @@ Rules:
             }
         }
 
-        // High-accuracy Wikipedia fallback (singers + lyricist + duration + title/phonetic match!)
-        val finalTitle = bestWikiEntry?.title ?: cleanInputTitle
-        val finalSingers = bestWikiEntry?.singers?.takeIf { it.isNotBlank() } ?: track.artist
-        val finalDir = wikiMeta.composer ?: track.musicDirectorHint
-        val finalYear = wikiMeta.year ?: track.year
+        // High-accuracy Wikipedia + MusicBrainz fallback (singers + slight-diff duration + spelling/spacing!)
+        val finalTitle = bestEntry?.title ?: cleanInputTitle
+        val finalSingers = bestEntry?.singers?.takeIf { it.isNotBlank() } ?: track.artist
+        val finalDir = effectiveComposer ?: track.musicDirectorHint
+        val finalYear = effectiveYear ?: track.year
         val finalLang = wikiMeta.language?.takeIf { it in listOf("Tamil", "Telugu", "Malayalam", "Kannada", "Hindi", "English") }
         val updated = track.copy(
             title = finalTitle,
@@ -2681,11 +3097,14 @@ Rules:
             .distinctBy { it.lowercase() }
             .joinToString(" ")
         val changed = updated != track || !newQuery.equals(userQuery.trim(), ignoreCase = true)
+        val srcTag = formatSourcesTag(false, bestEntry)
         val summary = when {
-            bestWikiEntry != null ->
-                "Matched: $finalTitle${if (cleanAlbum.isNotBlank()) " · $cleanAlbum" else ""}${finalYear?.let { " ($it)" } ?: ""}"
-            wikiMeta.year != null || wikiMeta.composer != null ->
-                "Verified: $finalTitle${if (cleanAlbum.isNotBlank()) " · $cleanAlbum" else ""}${finalYear?.let { " ($it)" } ?: ""}"
+            bestEntry != null -> {
+                val head = describeTitleFix(cleanInputTitle, finalTitle)
+                "$head${if (cleanAlbum.isNotBlank()) " · $cleanAlbum" else ""}${finalYear?.let { " ($it)" } ?: ""}$srcTag"
+            }
+            wikiMeta.year != null || effectiveComposer != null ->
+                "Verified: $finalTitle${if (cleanAlbum.isNotBlank()) " · $cleanAlbum" else ""}${finalYear?.let { " ($it)" } ?: ""}$srcTag"
             geminiApiKey.isBlank() ->
                 "Add a Gemini key in Settings for lyric/alternate-title matching."
             lastAiErr != null ->
