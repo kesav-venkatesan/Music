@@ -158,6 +158,7 @@ data class AppUiState(
     val isSyncingFirebase: Boolean = false,
     val lastFirebaseMessage: String? = null,
     val isBatchTransferringToOneDrive: Boolean = false,
+    val isBatchDownloadingToLocal: Boolean = false,
     val oneDriveConfig: com.applemusicoffline.app.data.OneDriveConfig = com.applemusicoffline.app.data.OneDriveConfig(),
     val oneDriveAccounts: List<com.applemusicoffline.app.data.OneDriveAccount> = emptyList(),
     val oneDriveDevicePrompt: com.applemusicoffline.app.data.OneDriveDeviceCodePrompt? = null,
@@ -2589,6 +2590,99 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private val batchOdTransferMutex = kotlinx.coroutines.sync.Mutex()
+    private val batchLocalDlMutex = kotlinx.coroutines.sync.Mutex()
+
+    /**
+     * Downloads every cloud-streamable song in a playlist/album/stream list straight to local
+     * device storage (`Music/Telegram Downloads/` or `Music/OneDrive Downloads/`).
+     * Checks normalized song names against ALL existing local songs first so anything already
+     * downloaded on the device is skipped cleanly with zero wasted data!
+     */
+    fun downloadSongsBatchToLocal(songs: List<Song>, collectionLabel: String = "songs") {
+        val cloudTracks = songs.filter {
+            it.isCloudStream && !it.relativePath.startsWith("Telegram MTProto Stream", ignoreCase = true)
+        }
+        if (cloudTracks.isEmpty()) {
+            showToast("All songs are already downloaded locally ✓")
+            return
+        }
+        if (_ui.value.isBatchDownloadingToLocal) {
+            showToast("Batch download already running…")
+            return
+        }
+        val localKeys = mutableSetOf<String>()
+        for (s in repository.songs.value) {
+            if (!s.isCloudStream) {
+                localKeys.addAll(com.applemusicoffline.app.data.OneDriveStore.normalizedNameKeysForSong(s))
+            }
+        }
+        var skipped = 0
+        val toDownload = mutableListOf<Song>()
+        val queuedKeys = mutableSetOf<String>()
+        for (track in cloudTracks) {
+            val keys = com.applemusicoffline.app.data.OneDriveStore.normalizedNameKeysForSong(track)
+            if (keys.any { it in localKeys } || keys.any { it in queuedKeys }) {
+                skipped++
+            } else {
+                toDownload.add(track)
+                queuedKeys.addAll(keys)
+            }
+        }
+        if (toDownload.isEmpty()) {
+            showToast("All ${cloudTracks.size} songs in $collectionLabel are already on device ✓")
+            return
+        }
+
+        _ui.update { it.copy(isBatchDownloadingToLocal = true) }
+        val startNote = buildString {
+            append("Downloading ${toDownload.size} ${if (toDownload.size == 1) "song" else "songs"}")
+            if (skipped > 0) append(" ($skipped already local)")
+            append("…")
+        }
+        showToast(startNote)
+        val notifId = uploadNotifIdGen.getAndIncrement()
+        com.applemusicoffline.app.data.CloudUploadNotifier.showProgress(app, notifId, collectionLabel, "Device", 0)
+
+        uploadScope.launch {
+            batchLocalDlMutex.withLock {
+                var downloaded = 0
+                var failed = 0
+                try {
+                    toDownload.forEachIndexed { idx, song ->
+                        val pct = ((idx * 100) / toDownload.size).coerceIn(0, 99)
+                        com.applemusicoffline.app.data.CloudUploadNotifier.showProgress(
+                            app, notifId, "${idx + 1}/${toDownload.size}: ${song.title}", "Device", pct
+                        )
+                        val (ok, _) = if (song.cloudProvider == "onedrive") {
+                            com.applemusicoffline.app.data.OneDriveStore.downloadTrackToDevice(app, song)
+                        } else {
+                            com.applemusicoffline.app.data.TelegramChannelStore.downloadTrackToDevice(app, song)
+                        }
+                        if (ok) {
+                            downloaded++
+                            localKeys.addAll(com.applemusicoffline.app.data.OneDriveStore.normalizedNameKeysForSong(song))
+                        } else {
+                            failed++
+                        }
+                    }
+                    if (downloaded > 0) rescanDevice()
+                    val summary = buildString {
+                        append("Downloaded $downloaded to device")
+                        if (skipped > 0) append(" · $skipped skipped")
+                        if (failed > 0) append(" · $failed failed")
+                    }
+                    com.applemusicoffline.app.data.CloudUploadNotifier.showComplete(
+                        app, notifId, collectionLabel, "Device", failed == 0, summary
+                    )
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                        showToast(summary)
+                    }
+                } finally {
+                    _ui.update { it.copy(isBatchDownloadingToLocal = false) }
+                }
+            }
+        }
+    }
 
     fun uploadSongToOneDriveCloud(song: Song, accountId: String? = null) {
         if (!com.applemusicoffline.app.data.AppSettingsBackupManager.isCloudWriteAllowed(app)) {

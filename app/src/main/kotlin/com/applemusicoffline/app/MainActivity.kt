@@ -54,6 +54,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.LocalFireDepartment
 import androidx.compose.material.icons.rounded.Refresh
@@ -641,7 +642,9 @@ private fun AppleMusicOfflineApp(vm: MusicViewModel) {
                         onPlayAlbum = { idx, sh -> vm.playback.playFromList(album.songs, idx, sh) },
                         onTogglePin = { vm.togglePinAlbum(album) },
                         onShareAlbum = { vm.shareAlbumInfo(album) },
-                        onSongMore = vm::openSongActions
+                        onSongMore = vm::openSongActions,
+                        isDownloadingAll = ui.isBatchDownloadingToLocal,
+                        onDownloadAll = { vm.downloadSongsBatchToLocal(album.songs, album.name) }
                     )
                 } else {
                     LaunchedEffect(Unit) { vm.navigateBack() }
@@ -659,7 +662,9 @@ private fun AppleMusicOfflineApp(vm: MusicViewModel) {
                         onOpenAlbum = { vm.navigateTo(AppDestination.AlbumDetail(it.id)) },
                         onPlaySongs = { list, idx, sh -> vm.playback.playFromList(list, idx, sh) },
                         onTogglePin = { vm.togglePinArtist(artist) },
-                        onSongMore = vm::openSongActions
+                        onSongMore = vm::openSongActions,
+                        isDownloadingAll = ui.isBatchDownloadingToLocal,
+                        onDownloadAll = { vm.downloadSongsBatchToLocal(artist.songs, artist.name) }
                     )
                 } else {
                     LaunchedEffect(Unit) { vm.navigateBack() }
@@ -681,7 +686,9 @@ private fun AppleMusicOfflineApp(vm: MusicViewModel) {
                             bottomPadding = bottomContentPadding,
                             onBack = { vm.navigateBack() },
                             onPlaySongs = { list, idx, sh -> vm.playback.playFromList(list, idx, sh) },
-                            onSongMore = vm::openSongActions
+                            onSongMore = vm::openSongActions,
+                            isDownloadingAll = ui.isBatchDownloadingToLocal,
+                            onDownloadAll = { vm.downloadSongsBatchToLocal(mix.songs, mix.title) }
                         )
                     } else LaunchedEffect(Unit) { vm.navigateBack() }
                 } else {
@@ -705,7 +712,9 @@ private fun AppleMusicOfflineApp(vm: MusicViewModel) {
                             onTogglePin = { vm.togglePinPlaylist(pl) },
                             onRename = { vm.openRenamePlaylist(pl) },
                             onExport = { vm.exportAndSharePlaylist(pl) },
-                            onDelete = { vm.deletePlaylist(pl) }
+                            onDelete = { vm.deletePlaylist(pl) },
+                            isDownloadingAll = ui.isBatchDownloadingToLocal,
+                            onDownloadAll = { vm.downloadSongsBatchToLocal(pl.songs, pl.name) }
                         )
                     } else LaunchedEffect(Unit) { vm.navigateBack() }
                 }
@@ -725,7 +734,9 @@ private fun AppleMusicOfflineApp(vm: MusicViewModel) {
                         bottomPadding = bottomContentPadding,
                         onBack = { vm.navigateBack() },
                         onPlaySongs = { list, idx, sh -> vm.playback.playFromList(list, idx, sh) },
-                        onSongMore = vm::openSongActions
+                        onSongMore = vm::openSongActions,
+                        isDownloadingAll = ui.isBatchDownloadingToLocal,
+                        onDownloadAll = { vm.downloadSongsBatchToLocal(dir.songs, dir.name) }
                     )
                 } else LaunchedEffect(Unit) { vm.navigateBack() }
             }
@@ -767,6 +778,8 @@ private fun AppleMusicOfflineApp(vm: MusicViewModel) {
                     onBack = { vm.navigateBack() },
                     onPlaySongs = { list, idx, sh -> vm.playback.playFromList(list, idx, sh) },
                     onSongMore = vm::openSongActions,
+                    isDownloadingAll = ui.isBatchDownloadingToLocal,
+                    onDownloadAll = { vm.downloadSongsBatchToLocal(cloudList, "Telegram Stream") },
                     extraHeaderActions = {
                         val signedInOd = ui.oneDriveAccounts.filter { it.isSignedIn }
                         if (ui.cloudWriteAllowed && signedInOd.isNotEmpty() && cloudList.isNotEmpty()) {
@@ -874,7 +887,9 @@ private fun AppleMusicOfflineApp(vm: MusicViewModel) {
                     bottomPadding = bottomContentPadding,
                     onBack = { vm.navigateBack() },
                     onPlaySongs = { list, idx, sh -> vm.playback.playFromList(list, idx, sh) },
-                    onSongMore = vm::openSongActions
+                    onSongMore = vm::openSongActions,
+                    isDownloadingAll = ui.isBatchDownloadingToLocal,
+                    onDownloadAll = { vm.downloadSongsBatchToLocal(odList, "OneDrive Stream") }
                 )
             }
             AppDestination.DownloadedDetail -> {
@@ -911,6 +926,7 @@ private fun AppleMusicOfflineApp(vm: MusicViewModel) {
                     isSyncingTelegram = ui.isSyncingTelegram,
                     hasFirebaseConfig = ui.firebaseConfig.isConfigured,
                     isSyncingFirebase = ui.isSyncingFirebase,
+                    isDownloadingAll = ui.isBatchDownloadingToLocal,
                     currentSongId = playbackState.currentSong?.id,
                     isPlaying = playbackState.isPlaying,
                     bottomPadding = bottomContentPadding,
@@ -920,6 +936,7 @@ private fun AppleMusicOfflineApp(vm: MusicViewModel) {
                         if (ui.telegramChannelConfig.hasStreamConfig) vm.syncTelegramChannel(silent = false)
                         else vm.openSettingsScreen()
                     },
+                    onDownloadAll = { list, label -> vm.downloadSongsBatchToLocal(list, label) },
                     onOpenSettings = vm::openSettingsScreen,
                     onPlaySongs = { list, idx -> vm.playback.playFromList(list, idx, false) },
                     onSongMore = vm::openSongActions
@@ -981,7 +998,9 @@ private fun AppleMusicOfflineApp(vm: MusicViewModel) {
                         bottomPadding = bottomContentPadding,
                         onBack = { vm.navigateBack() },
                         onPlaySongs = { list, idx, sh -> vm.playback.playFromList(list, idx, sh) },
-                        onSongMore = vm::openSongActions
+                        onSongMore = vm::openSongActions,
+                        isDownloadingAll = ui.isBatchDownloadingToLocal,
+                        onDownloadAll = { vm.downloadSongsBatchToLocal(mood.songs, mood.title) }
                     )
                 } else LaunchedEffect(Unit) { vm.navigateBack() }
             }
@@ -1004,7 +1023,9 @@ private fun AppleMusicOfflineApp(vm: MusicViewModel) {
                     bottomPadding = bottomContentPadding,
                     onBack = { vm.navigateBack() },
                     onPlaySongs = { list, idx, sh -> vm.playback.playFromList(list, idx, sh) },
-                    onSongMore = vm::openSongActions
+                    onSongMore = vm::openSongActions,
+                    isDownloadingAll = ui.isBatchDownloadingToLocal,
+                    onDownloadAll = { vm.downloadSongsBatchToLocal(filteredSongs, if (isLosslessFilter) "Lossless" else currentDest.genreName) }
                 )
             }
             AppDestination.FavouritesDetail -> {
@@ -1020,7 +1041,9 @@ private fun AppleMusicOfflineApp(vm: MusicViewModel) {
                     bottomPadding = bottomContentPadding,
                     onBack = { vm.navigateBack() },
                     onPlaySongs = { list, idx, sh -> vm.playback.playFromList(list, idx, sh) },
-                    onSongMore = vm::openSongActions
+                    onSongMore = vm::openSongActions,
+                    isDownloadingAll = ui.isBatchDownloadingToLocal,
+                    onDownloadAll = { vm.downloadSongsBatchToLocal(favouriteSongs, "Favourite Songs") }
                 )
             }
             AppDestination.RecentlyAddedDetail -> {
@@ -1810,12 +1833,14 @@ private fun StreamsHubScreen(
     isSyncingTelegram: Boolean = false,
     hasFirebaseConfig: Boolean = false,
     isSyncingFirebase: Boolean = false,
+    isDownloadingAll: Boolean = false,
     currentSongId: Long?,
     isPlaying: Boolean = false,
     bottomPadding: PaddingValues,
     onBack: () -> Unit,
     onRefreshFirebase: () -> Unit = {},
     onRefreshTelegram: () -> Unit = {},
+    onDownloadAll: (List<Song>, String) -> Unit = { _, _ -> },
     onOpenSettings: () -> Unit,
     onPlaySongs: (List<Song>, Int) -> Unit,
     onSongMore: (Song) -> Unit
@@ -1843,6 +1868,33 @@ private fun StreamsHubScreen(
                 Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back", tint = AppleRed)
             }
             Text("Streams", color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+            if (shownSongs.isNotEmpty()) {
+                IconButton(
+                    onClick = {
+                        val label = when (filter) {
+                            "ONEDRIVE" -> "OneDrive Stream"
+                            "TELEGRAM" -> "Telegram Stream"
+                            else -> "Streams"
+                        }
+                        onDownloadAll(shownSongs, label)
+                    },
+                    enabled = !isDownloadingAll
+                ) {
+                    if (isDownloadingAll) {
+                        CircularProgressIndicator(
+                            color = Color.White,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    } else {
+                        Icon(
+                            Icons.Rounded.ArrowDownward,
+                            contentDescription = "Download all missing songs to device",
+                            tint = Color.White
+                        )
+                    }
+                }
+            }
             if (hasFirebaseConfig) {
                 IconButton(onClick = onRefreshFirebase, enabled = !isSyncingFirebase) {
                     if (isSyncingFirebase) {

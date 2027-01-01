@@ -26,6 +26,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
@@ -37,6 +38,7 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shuffle
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -101,7 +103,9 @@ fun AlbumDetailScreen(
     onPlayAlbum: (Int, Boolean) -> Unit,
     onTogglePin: () -> Unit,
     onShareAlbum: () -> Unit,
-    onSongMore: (Song) -> Unit
+    onSongMore: (Song) -> Unit,
+    isDownloadingAll: Boolean = false,
+    onDownloadAll: (() -> Unit)? = null
 ) {
     val dominant = rememberDominantColors(
         artworkUri = album.albumArtUri,
@@ -150,6 +154,10 @@ fun AlbumDetailScreen(
                 ) {
                     CircleIconButton(Icons.AutoMirrored.Rounded.ArrowBack, "Back", onBack)
                     Spacer(Modifier.weight(1f))
+                    if (onDownloadAll != null && album.songs.any { it.isCloudStream }) {
+                        CircleDownloadAllButton(isDownloadingAll, onDownloadAll)
+                        Spacer(Modifier.width(10.dp))
+                    }
                     CircleIconButton(Icons.Rounded.Share, "Share", onShareAlbum)
                     Spacer(Modifier.width(10.dp))
                     Box {
@@ -388,7 +396,9 @@ fun ArtistDetailScreen(
     onOpenAlbum: (Album) -> Unit,
     onPlaySongs: (List<Song>, Int, Boolean) -> Unit,
     onTogglePin: () -> Unit,
-    onSongMore: (Song) -> Unit
+    onSongMore: (Song) -> Unit,
+    isDownloadingAll: Boolean = false,
+    onDownloadAll: (() -> Unit)? = null
 ) {
     val dominant = rememberDominantColors(
         artworkUri = artist.albumArtUri,
@@ -438,6 +448,10 @@ fun ArtistDetailScreen(
                 ) {
                     CircleIconButton(Icons.AutoMirrored.Rounded.ArrowBack, "Back", onBack)
                     Spacer(Modifier.weight(1f))
+                    if (onDownloadAll != null && artist.songs.any { it.isCloudStream }) {
+                        CircleDownloadAllButton(isDownloadingAll, onDownloadAll)
+                        Spacer(Modifier.width(10.dp))
+                    }
                     CircleIconButton(
                         icon = if (artist.isPinned) Icons.Rounded.Check else Icons.Rounded.PushPin,
                         desc = "Pin Artist",
@@ -581,6 +595,8 @@ fun SongCollectionDetailScreen(
     onRename: (() -> Unit)? = null,
     onExport: (() -> Unit)? = null,
     onDelete: (() -> Unit)? = null,
+    isDownloadingAll: Boolean = false,
+    onDownloadAll: (() -> Unit)? = null,
     extraHeaderActions: (@Composable RowScope.() -> Unit)? = null
 ) {
     var showMenu by remember { mutableStateOf(false) }
@@ -609,6 +625,10 @@ fun SongCollectionDetailScreen(
                 ) {
                     CircleIconButton(Icons.AutoMirrored.Rounded.ArrowBack, "Back", onBack)
                     Spacer(Modifier.weight(1f))
+                    if (onDownloadAll != null && songs.any { it.isCloudStream }) {
+                        CircleDownloadAllButton(isDownloadingAll, onDownloadAll)
+                        Spacer(Modifier.width(8.dp))
+                    }
                     extraHeaderActions?.invoke(this)
                     if (isCustomPlaylist || onTogglePin != null) {
                         Box {
@@ -900,6 +920,36 @@ private fun StatCard(label: String, value: String, modifier: Modifier = Modifier
         Text(value, color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(2.dp))
         Text(label, color = AppleTextSecondary, fontSize = 12.5.sp)
+    }
+}
+
+@Composable
+private fun CircleDownloadAllButton(
+    isDownloading: Boolean,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .size(40.dp)
+            .clip(CircleShape)
+            .background(Color.Black.copy(alpha = 0.42f))
+            .clickable(enabled = !isDownloading, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        if (isDownloading) {
+            CircularProgressIndicator(
+                color = Color.White,
+                strokeWidth = 2.dp,
+                modifier = Modifier.size(18.dp)
+            )
+        } else {
+            Icon(
+                Icons.Rounded.ArrowDownward,
+                contentDescription = "Download all missing songs to device",
+                tint = Color.White,
+                modifier = Modifier.size(21.dp)
+            )
+        }
     }
 }
 
