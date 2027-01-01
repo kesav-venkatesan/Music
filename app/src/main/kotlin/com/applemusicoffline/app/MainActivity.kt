@@ -2250,7 +2250,9 @@ private fun StreamsHubScreen(
                 LazyColumn(
                     state = listState,
                     modifier = Modifier.weight(1f).fillMaxWidth(),
-                    contentPadding = PaddingValues(bottom = bottomPadding.calculateBottomPadding() + 78.dp)
+                    contentPadding = PaddingValues(
+                        bottom = if (isSearchOpen) 12.dp else bottomPadding.calculateBottomPadding() + 78.dp
+                    )
                 ) {
                     itemsIndexed(shownSongs, key = { idx, s -> "st_${s.id}_$idx" }) { idx, song ->
                         val src = if (song.cloudProvider == "onedrive") "OneDrive" else "Telegram"
@@ -2265,78 +2267,89 @@ private fun StreamsHubScreen(
                     }
                 }
             }
-        }
 
-        // Sleek bottom-right floating Search button / expanding pill (lifted above mini-player & keyboard!)
-        val fabBottom = if (imeOpen) 12.dp else bottomPadding.calculateBottomPadding() + 14.dp
-        if (isSearchOpen) {
-            Row(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .navigationBarsPadding()
-                    .imePadding()
-                    .padding(horizontal = 16.dp)
-                    .padding(bottom = fabBottom)
-                    .height(48.dp)
-                    .clip(RoundedCornerShape(24.dp))
-                    .background(Color(0xF51C1C1E))
-                    .border(0.75.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(24.dp))
-                    .padding(start = 14.dp, end = 8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Icon(
-                    Icons.Rounded.Search,
-                    contentDescription = null,
-                    tint = Color.White.copy(alpha = 0.72f),
-                    modifier = Modifier.size(20.dp)
-                )
-                Spacer(Modifier.width(8.dp))
-                Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-                    if (searchQuery.isEmpty()) {
-                        Text(
-                            when (filter) {
-                                "ONEDRIVE" -> "Search OneDrive songs…"
-                                "TELEGRAM" -> "Search Telegram songs…"
-                                else -> "Search all streams…"
-                            },
-                            color = AppleTextSecondary,
-                            fontSize = 14.5.sp,
-                            maxLines = 1
+            // Docked bottom Search bar when expanded: shrinks the song list above it so NO song ever hides
+            // behind the search bar, status bar, mini-player, or keyboard!
+            if (isSearchOpen) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFF0A0A0C))
+                        .then(if (imeOpen) Modifier.imePadding() else Modifier)
+                        .padding(
+                            start = 16.dp,
+                            end = 16.dp,
+                            top = 8.dp,
+                            bottom = if (imeOpen) 10.dp else bottomPadding.calculateBottomPadding() + 10.dp
                         )
-                    }
-                    BasicTextField(
-                        value = searchQuery,
-                        onValueChange = { searchQuery = it },
-                        singleLine = true,
-                        textStyle = TextStyle(color = Color.White, fontSize = 14.5.sp),
-                        cursorBrush = SolidColor(AppleRed),
+                ) {
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .focusRequester(focusRequester)
-                    )
-                }
-                IconButton(
-                    onClick = {
-                        if (searchQuery.isNotEmpty()) {
-                            searchQuery = ""
-                        } else {
-                            focusManager.clearFocus()
-                            keyboard?.hide()
-                            isSearchOpen = false
+                            .height(46.dp)
+                            .clip(RoundedCornerShape(23.dp))
+                            .background(Color(0xFF1C1C1E))
+                            .border(0.75.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(23.dp))
+                            .padding(start = 14.dp, end = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            Icons.Rounded.Search,
+                            contentDescription = null,
+                            tint = Color.White.copy(alpha = 0.72f),
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                            if (searchQuery.isEmpty()) {
+                                Text(
+                                    when (filter) {
+                                        "ONEDRIVE" -> "Search OneDrive songs…"
+                                        "TELEGRAM" -> "Search Telegram songs…"
+                                        else -> "Search all streams…"
+                                    },
+                                    color = AppleTextSecondary,
+                                    fontSize = 14.5.sp,
+                                    maxLines = 1
+                                )
+                            }
+                            BasicTextField(
+                                value = searchQuery,
+                                onValueChange = { searchQuery = it },
+                                singleLine = true,
+                                textStyle = TextStyle(color = Color.White, fontSize = 14.5.sp),
+                                cursorBrush = SolidColor(AppleRed),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .focusRequester(focusRequester)
+                            )
                         }
-                    },
-                    modifier = Modifier.size(34.dp)
-                ) {
-                    Icon(
-                        Icons.Rounded.Close,
-                        contentDescription = if (searchQuery.isNotEmpty()) "Clear search" else "Close search",
-                        tint = Color.White.copy(alpha = 0.8f),
-                        modifier = Modifier.size(18.dp)
-                    )
+                        IconButton(
+                            onClick = {
+                                if (searchQuery.isNotEmpty()) {
+                                    searchQuery = ""
+                                } else {
+                                    focusManager.clearFocus()
+                                    keyboard?.hide()
+                                    isSearchOpen = false
+                                }
+                            },
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(
+                                Icons.Rounded.Close,
+                                contentDescription = if (searchQuery.isNotEmpty()) "Clear search" else "Close search",
+                                tint = Color.White.copy(alpha = 0.8f),
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
                 }
             }
-        } else {
+        }
+
+        // Sleek bottom-right floating Search button when collapsed
+        if (!isSearchOpen) {
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)

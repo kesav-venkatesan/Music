@@ -655,11 +655,18 @@ fun SongCollectionDetailScreen(
                 )
         )
 
-        LazyColumn(
-            state = listState,
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(bottom = bottomPadding.calculateBottomPadding() + if (enableSearch) 78.dp else 36.dp)
-        ) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+                contentPadding = PaddingValues(
+                    bottom = when {
+                        enableSearch && isSearchOpen -> 12.dp
+                        enableSearch -> bottomPadding.calculateBottomPadding() + 78.dp
+                        else -> bottomPadding.calculateBottomPadding() + 36.dp
+                    }
+                )
+            ) {
             item {
                 Row(
                     modifier = Modifier
@@ -805,91 +812,99 @@ fun SongCollectionDetailScreen(
             }
         }
 
-        if (enableSearch) {
-            val fabBottom = if (imeOpen) 12.dp else bottomPadding.calculateBottomPadding() + 14.dp
-            if (isSearchOpen) {
-                Row(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
-                        .navigationBarsPadding()
-                        .imePadding()
-                        .padding(horizontal = 16.dp)
-                        .padding(bottom = fabBottom)
-                        .height(48.dp)
-                        .clip(RoundedCornerShape(24.dp))
-                        .background(Color(0xF51C1C1E))
-                        .border(0.75.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(24.dp))
-                        .padding(start = 14.dp, end = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        Icons.Rounded.Search,
-                        contentDescription = null,
-                        tint = Color.White.copy(alpha = 0.72f),
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-                        if (searchQuery.isEmpty()) {
-                            Text(
-                                "Search $title…",
-                                color = AppleTextSecondary,
-                                fontSize = 14.5.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        BasicTextField(
-                            value = searchQuery,
-                            onValueChange = { searchQuery = it },
-                            singleLine = true,
-                            textStyle = TextStyle(color = Color.White, fontSize = 14.5.sp),
-                            cursorBrush = SolidColor(AppleRed),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .focusRequester(focusRequester)
-                        )
-                    }
-                    IconButton(
-                        onClick = {
-                            if (searchQuery.isNotEmpty()) {
-                                searchQuery = ""
-                            } else {
-                                focusManager.clearFocus()
-                                keyboard?.hide()
-                                isSearchOpen = false
-                            }
-                        },
-                        modifier = Modifier.size(34.dp)
-                    ) {
-                        Icon(
-                            Icons.Rounded.Close,
-                            contentDescription = if (searchQuery.isNotEmpty()) "Clear search" else "Close search",
-                            tint = Color.White.copy(alpha = 0.8f),
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                }
-            } else {
+            if (enableSearch && isSearchOpen) {
                 Box(
                     modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(end = 18.dp, bottom = bottomPadding.calculateBottomPadding() + 14.dp)
-                        .size(52.dp)
-                        .clip(CircleShape)
-                        .background(Color(0xEB222226))
-                        .border(0.75.dp, Color.White.copy(alpha = 0.16f), CircleShape)
-                        .clickable { isSearchOpen = true },
-                    contentAlignment = Alignment.Center
+                        .fillMaxWidth()
+                        .background(Color(0xFF0A0A0C))
+                        .then(if (imeOpen) Modifier.imePadding() else Modifier)
+                        .padding(
+                            start = 16.dp,
+                            end = 16.dp,
+                            top = 8.dp,
+                            bottom = if (imeOpen) 10.dp else bottomPadding.calculateBottomPadding() + 10.dp
+                        )
                 ) {
-                    Icon(
-                        Icons.Rounded.Search,
-                        contentDescription = "Search $title",
-                        tint = Color.White,
-                        modifier = Modifier.size(23.dp)
-                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(46.dp)
+                            .clip(RoundedCornerShape(23.dp))
+                            .background(Color(0xFF1C1C1E))
+                            .border(0.75.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(23.dp))
+                            .padding(start = 14.dp, end = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            Icons.Rounded.Search,
+                            contentDescription = null,
+                            tint = Color.White.copy(alpha = 0.72f),
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                            if (searchQuery.isEmpty()) {
+                                Text(
+                                    "Search $title…",
+                                    color = AppleTextSecondary,
+                                    fontSize = 14.5.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            BasicTextField(
+                                value = searchQuery,
+                                onValueChange = { searchQuery = it },
+                                singleLine = true,
+                                textStyle = TextStyle(color = Color.White, fontSize = 14.5.sp),
+                                cursorBrush = SolidColor(AppleRed),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .focusRequester(focusRequester)
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                if (searchQuery.isNotEmpty()) {
+                                    searchQuery = ""
+                                } else {
+                                    focusManager.clearFocus()
+                                    keyboard?.hide()
+                                    isSearchOpen = false
+                                }
+                            },
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(
+                                Icons.Rounded.Close,
+                                contentDescription = if (searchQuery.isNotEmpty()) "Clear search" else "Close search",
+                                tint = Color.White.copy(alpha = 0.8f),
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
                 }
+            }
+        }
+
+        if (enableSearch && !isSearchOpen) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 18.dp, bottom = bottomPadding.calculateBottomPadding() + 14.dp)
+                    .size(52.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xEB222226))
+                    .border(0.75.dp, Color.White.copy(alpha = 0.16f), CircleShape)
+                    .clickable { isSearchOpen = true },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.Rounded.Search,
+                    contentDescription = "Search $title",
+                    tint = Color.White,
+                    modifier = Modifier.size(23.dp)
+                )
             }
         }
     }
