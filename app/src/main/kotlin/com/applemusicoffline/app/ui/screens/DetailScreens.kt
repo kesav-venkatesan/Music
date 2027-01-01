@@ -655,14 +655,19 @@ fun SongCollectionDetailScreen(
                 )
         )
 
+        val hasMiniPlayer = bottomPadding.calculateBottomPadding() > 120.dp
         Column(modifier = Modifier.fillMaxSize()) {
             LazyColumn(
                 state = listState,
-                modifier = Modifier.weight(1f).fillMaxWidth(),
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .then(if (enableSearch && isSearchOpen && imeOpen) Modifier.imePadding() else Modifier),
                 contentPadding = PaddingValues(
                     bottom = when {
-                        enableSearch && isSearchOpen -> 12.dp
-                        enableSearch -> bottomPadding.calculateBottomPadding() + 78.dp
+                        enableSearch && isSearchOpen && imeOpen -> 74.dp
+                        enableSearch && hasMiniPlayer -> 228.dp
+                        enableSearch -> 166.dp
                         else -> bottomPadding.calculateBottomPadding() + 36.dp
                     }
                 )
@@ -811,100 +816,95 @@ fun SongCollectionDetailScreen(
                 }
             }
         }
-
-            if (enableSearch && isSearchOpen) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(Color(0xFF0A0A0C))
-                        .then(if (imeOpen) Modifier.imePadding() else Modifier)
-                        .padding(
-                            start = 16.dp,
-                            end = 16.dp,
-                            top = 8.dp,
-                            bottom = if (imeOpen) 10.dp else bottomPadding.calculateBottomPadding() + 10.dp
-                        )
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(46.dp)
-                            .clip(RoundedCornerShape(23.dp))
-                            .background(Color(0xFF1C1C1E))
-                            .border(0.75.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(23.dp))
-                            .padding(start = 14.dp, end = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            Icons.Rounded.Search,
-                            contentDescription = null,
-                            tint = Color.White.copy(alpha = 0.72f),
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-                            if (searchQuery.isEmpty()) {
-                                Text(
-                                    "Search $title…",
-                                    color = AppleTextSecondary,
-                                    fontSize = 14.5.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            BasicTextField(
-                                value = searchQuery,
-                                onValueChange = { searchQuery = it },
-                                singleLine = true,
-                                textStyle = TextStyle(color = Color.White, fontSize = 14.5.sp),
-                                cursorBrush = SolidColor(AppleRed),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .focusRequester(focusRequester)
-                            )
-                        }
-                        IconButton(
-                            onClick = {
-                                if (searchQuery.isNotEmpty()) {
-                                    searchQuery = ""
-                                } else {
-                                    focusManager.clearFocus()
-                                    keyboard?.hide()
-                                    isSearchOpen = false
-                                }
-                            },
-                            modifier = Modifier.size(34.dp)
-                        ) {
-                            Icon(
-                                Icons.Rounded.Close,
-                                contentDescription = if (searchQuery.isNotEmpty()) "Clear search" else "Close search",
-                                tint = Color.White.copy(alpha = 0.8f),
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                    }
-                }
-            }
         }
 
-        if (enableSearch && !isSearchOpen) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(end = 18.dp, bottom = bottomPadding.calculateBottomPadding() + 14.dp)
-                    .size(52.dp)
-                    .clip(CircleShape)
-                    .background(Color(0xEB222226))
-                    .border(0.75.dp, Color.White.copy(alpha = 0.16f), CircleShape)
-                    .clickable { isSearchOpen = true },
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    Icons.Rounded.Search,
-                    contentDescription = "Search $title",
-                    tint = Color.White,
-                    modifier = Modifier.size(23.dp)
-                )
+        if (enableSearch) {
+            val capsuleShape = RoundedCornerShape(28.dp)
+            if (isSearchOpen) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .then(if (imeOpen) Modifier.imePadding() else Modifier.navigationBarsPadding())
+                        .padding(horizontal = 14.dp)
+                        .padding(bottom = if (imeOpen) 10.dp else if (hasMiniPlayer) 152.dp else 90.dp)
+                        .height(50.dp)
+                        .shadow(14.dp, capsuleShape, ambientColor = Color.Black, spotColor = Color.Black)
+                        .clip(capsuleShape)
+                        .background(com.applemusicoffline.app.ui.theme.AppleMiniPlayerBg)
+                        .border(1.dp, com.applemusicoffline.app.ui.theme.AppleGlassBorder, capsuleShape)
+                        .padding(start = 16.dp, end = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        Icons.Rounded.Search,
+                        contentDescription = null,
+                        tint = Color.White.copy(alpha = 0.78f),
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                        if (searchQuery.isEmpty()) {
+                            Text(
+                                "Search $title…",
+                                color = AppleTextSecondary,
+                                fontSize = 14.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        BasicTextField(
+                            value = searchQuery,
+                            onValueChange = { searchQuery = it },
+                            singleLine = true,
+                            textStyle = TextStyle(color = Color.White, fontSize = 14.5.sp),
+                            cursorBrush = SolidColor(AppleRed),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .focusRequester(focusRequester)
+                        )
+                    }
+                    IconButton(
+                        onClick = {
+                            if (searchQuery.isNotEmpty()) {
+                                searchQuery = ""
+                            } else {
+                                focusManager.clearFocus()
+                                keyboard?.hide()
+                                isSearchOpen = false
+                            }
+                        },
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Icon(
+                            Icons.Rounded.Close,
+                            contentDescription = if (searchQuery.isNotEmpty()) "Clear search" else "Close search",
+                            tint = Color.White.copy(alpha = 0.85f),
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            } else {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .navigationBarsPadding()
+                        .padding(end = 16.dp, bottom = if (hasMiniPlayer) 152.dp else 90.dp)
+                        .size(52.dp)
+                        .shadow(14.dp, CircleShape, ambientColor = Color.Black, spotColor = Color.Black)
+                        .clip(CircleShape)
+                        .background(com.applemusicoffline.app.ui.theme.AppleMiniPlayerBg)
+                        .border(1.dp, com.applemusicoffline.app.ui.theme.AppleGlassBorder, CircleShape)
+                        .clickable { isSearchOpen = true },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        Icons.Rounded.Search,
+                        contentDescription = "Search $title",
+                        tint = Color.White,
+                        modifier = Modifier.size(23.dp)
+                    )
+                }
             }
         }
     }

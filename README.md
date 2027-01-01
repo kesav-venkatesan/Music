@@ -1,6 +1,6 @@
 # Music
 
-Native Android offline and cloud-hybrid music player (**Apple Music Offline**, `v2.7.2` / `versionCode 121`) built with **Kotlin** and **Jetpack Compose**.
+Native Android offline and cloud-hybrid music player (**Apple Music Offline**, `v2.7.3` / `versionCode 122`) built with **Kotlin** and **Jetpack Compose**.
 
 ## Tech Stack
 - **UI:** Jetpack Compose + Material 3 (`androidx.compose`)
