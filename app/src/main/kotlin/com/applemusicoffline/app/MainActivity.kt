@@ -19,6 +19,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -28,6 +29,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -71,6 +74,8 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import com.applemusicoffline.app.ui.components.SongRowItem
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -795,34 +800,20 @@ private fun AppleMusicOfflineApp(vm: MusicViewModel) {
                     isDownloadingAll = ui.isBatchDownloadingToLocal || ui.isBatchTransferringToOneDrive,
                     onDownloadAll = { showTgDownloadChooser = true },
                     extraHeaderActions = {
-                        if (ui.firebaseConfig.isConfigured) {
-                            IconButton(
-                                onClick = { vm.syncFirebaseCatalog(silent = false) },
-                                enabled = !ui.isSyncingFirebase
-                            ) {
-                                if (ui.isSyncingFirebase) {
-                                    CircularProgressIndicator(
-                                        color = Color(0xFFFFCA28),
-                                        strokeWidth = 2.dp,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                } else {
-                                    Icon(
-                                        Icons.Rounded.LocalFireDepartment,
-                                        contentDescription = "Reload Firebase Catalog",
-                                        tint = Color(0xFFFFCA28)
-                                    )
-                                }
-                            }
-                        }
+                        val isSyncingAny = ui.isSyncingFirebase || ui.isSyncingTelegram
+                        val hasFb = ui.firebaseConfig.isConfigured
+                        val hasTg = ui.telegramChannelConfig.hasStreamConfig
                         IconButton(
                             onClick = {
-                                if (ui.telegramChannelConfig.hasStreamConfig) vm.syncTelegramChannel(silent = false)
-                                else vm.openSettingsScreen()
+                                if (!hasFb && !hasTg) vm.openSettingsScreen()
+                                else {
+                                    if (hasFb) vm.syncFirebaseCatalog(silent = hasTg)
+                                    if (hasTg) vm.syncTelegramChannel(silent = false)
+                                }
                             },
-                            enabled = !ui.isSyncingTelegram
+                            enabled = !isSyncingAny
                         ) {
-                            if (ui.isSyncingTelegram) {
+                            if (isSyncingAny) {
                                 CircularProgressIndicator(
                                     color = Color(0xFF5AC8FA),
                                     strokeWidth = 2.dp,
@@ -831,7 +822,7 @@ private fun AppleMusicOfflineApp(vm: MusicViewModel) {
                             } else {
                                 Icon(
                                     Icons.Rounded.Refresh,
-                                    contentDescription = "Reload Telegram Channel",
+                                    contentDescription = "Sync Firebase & Telegram",
                                     tint = Color(0xFF5AC8FA)
                                 )
                             }
@@ -969,18 +960,20 @@ private fun AppleMusicOfflineApp(vm: MusicViewModel) {
                 StreamsHubScreen(
                     telegramSongs = tgList,
                     oneDriveSongs = odList,
-                    isSyncingTelegram = ui.isSyncingTelegram,
-                    hasFirebaseConfig = ui.firebaseConfig.isConfigured,
-                    isSyncingFirebase = ui.isSyncingFirebase,
+                    isSyncingAll = ui.isSyncingFirebase || ui.isSyncingTelegram,
                     isDownloadingAll = ui.isBatchDownloadingToLocal || ui.isBatchTransferringToOneDrive || ui.isBatchTransferringToTelegram,
                     currentSongId = playbackState.currentSong?.id,
                     isPlaying = playbackState.isPlaying,
                     bottomPadding = bottomContentPadding,
                     onBack = { vm.navigateBack() },
-                    onRefreshFirebase = { vm.syncFirebaseCatalog(silent = false) },
-                    onRefreshTelegram = {
-                        if (ui.telegramChannelConfig.hasStreamConfig) vm.syncTelegramChannel(silent = false)
-                        else vm.openSettingsScreen()
+                    onRefreshAll = {
+                        val hasFb = ui.firebaseConfig.isConfigured
+                        val hasTg = ui.telegramChannelConfig.hasStreamConfig
+                        if (!hasFb && !hasTg) vm.openSettingsScreen()
+                        else {
+                            if (hasFb) vm.syncFirebaseCatalog(silent = hasTg)
+                            if (hasTg) vm.syncTelegramChannel(silent = false)
+                        }
                     },
                     onOpenDownloadChooser = { activeFilter -> hubChooserFilter = activeFilter },
                     onOpenSettings = vm::openSettingsScreen,
@@ -2071,16 +2064,13 @@ private fun StreamDownloadChoiceSheet(
 private fun StreamsHubScreen(
     telegramSongs: List<Song>,
     oneDriveSongs: List<Song>,
-    isSyncingTelegram: Boolean = false,
-    hasFirebaseConfig: Boolean = false,
-    isSyncingFirebase: Boolean = false,
+    isSyncingAll: Boolean = false,
     isDownloadingAll: Boolean = false,
     currentSongId: Long?,
     isPlaying: Boolean = false,
     bottomPadding: PaddingValues,
     onBack: () -> Unit,
-    onRefreshFirebase: () -> Unit = {},
-    onRefreshTelegram: () -> Unit = {},
+    onRefreshAll: () -> Unit = {},
     onOpenDownloadChooser: (String) -> Unit = {},
     onOpenSettings: () -> Unit,
     onPlaySongs: (List<Song>, Int) -> Unit,
@@ -2089,6 +2079,23 @@ private fun StreamsHubScreen(
     var filter by remember { mutableStateOf("ALL") } // ALL, ONEDRIVE, TELEGRAM
     var isSearchOpen by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
+    val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+    val focusRequester = remember { FocusRequester() }
+    val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
+    val keyboard = androidx.compose.ui.platform.LocalSoftwareKeyboardController.current
+    val imeOpen = androidx.compose.foundation.layout.WindowInsets.ime
+        .getBottom(androidx.compose.ui.platform.LocalDensity.current) > 0
+
+    LaunchedEffect(isSearchOpen) {
+        if (isSearchOpen) runCatching { focusRequester.requestFocus() }
+    }
+    LaunchedEffect(listState.isScrollInProgress) {
+        if (listState.isScrollInProgress && isSearchOpen) {
+            focusManager.clearFocus()
+            keyboard?.hide()
+        }
+    }
+
     val baseSongs = when (filter) {
         "ONEDRIVE" -> oneDriveSongs
         "TELEGRAM" -> telegramSongs
@@ -2107,102 +2114,183 @@ private fun StreamsHubScreen(
         }
     }
 
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
             .statusBarsPadding()
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 8.dp, end = 16.dp, top = 12.dp, bottom = 6.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            IconButton(onClick = onBack) {
-                Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back", tint = AppleRed)
-            }
-            Text("Streams", color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-            IconButton(
-                onClick = {
-                    isSearchOpen = !isSearchOpen
-                    if (!isSearchOpen) searchQuery = ""
-                }
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Crisp single-line header: Back | Streams | Download | Sync (Firebase+Telegram) | Manage
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 6.dp, end = 14.dp, top = 10.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(
-                    if (isSearchOpen) Icons.Rounded.Close else Icons.Rounded.Search,
-                    contentDescription = if (isSearchOpen) "Close search" else "Search streams",
-                    tint = Color.White
+                IconButton(onClick = onBack, modifier = Modifier.size(40.dp)) {
+                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back", tint = AppleRed)
+                }
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    "Streams",
+                    color = Color.White,
+                    fontSize = 26.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
                 )
-            }
-            if (baseSongs.isNotEmpty()) {
+                if (baseSongs.isNotEmpty()) {
+                    IconButton(
+                        onClick = { onOpenDownloadChooser(filter) },
+                        enabled = !isDownloadingAll,
+                        modifier = Modifier.size(40.dp)
+                    ) {
+                        if (isDownloadingAll) {
+                            CircularProgressIndicator(
+                                color = Color.White,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        } else {
+                            Icon(
+                                Icons.Rounded.ArrowDownward,
+                                contentDescription = "Download or transfer songs",
+                                tint = Color.White
+                            )
+                        }
+                    }
+                }
                 IconButton(
-                    onClick = { onOpenDownloadChooser(filter) },
-                    enabled = !isDownloadingAll
+                    onClick = onRefreshAll,
+                    enabled = !isSyncingAll,
+                    modifier = Modifier.size(40.dp)
                 ) {
-                    if (isDownloadingAll) {
+                    if (isSyncingAll) {
                         CircularProgressIndicator(
-                            color = Color.White,
+                            color = Color(0xFF5AC8FA),
                             strokeWidth = 2.dp,
                             modifier = Modifier.size(18.dp)
                         )
                     } else {
                         Icon(
-                            Icons.Rounded.ArrowDownward,
-                            contentDescription = "Download or transfer songs",
-                            tint = Color.White
+                            Icons.Rounded.Refresh,
+                            contentDescription = "Sync Firebase & Telegram",
+                            tint = Color(0xFF5AC8FA)
                         )
                     }
                 }
-            }
-            if (hasFirebaseConfig) {
-                IconButton(onClick = onRefreshFirebase, enabled = !isSyncingFirebase) {
-                    if (isSyncingFirebase) {
-                        CircularProgressIndicator(
-                            color = Color(0xFFFFCA28),
-                            strokeWidth = 2.dp,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    } else {
-                        Icon(Icons.Rounded.LocalFireDepartment, "Reload Firebase Catalog", tint = Color(0xFFFFCA28))
-                    }
-                }
-            }
-            IconButton(onClick = onRefreshTelegram, enabled = !isSyncingTelegram) {
-                if (isSyncingTelegram) {
-                    CircularProgressIndicator(
+                Spacer(Modifier.width(4.dp))
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(Color(0xFF1A3242))
+                        .clickable(onClick = onOpenSettings)
+                        .padding(horizontal = 13.dp, vertical = 7.dp)
+                ) {
+                    Text(
+                        "Manage",
                         color = Color(0xFF5AC8FA),
-                        strokeWidth = 2.dp,
-                        modifier = Modifier.size(18.dp)
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false
                     )
-                } else {
-                    Icon(Icons.Rounded.Refresh, "Sync Telegram", tint = Color(0xFF5AC8FA))
                 }
             }
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(Color(0xFF1A3242))
-                    .clickable(onClick = onOpenSettings)
-                    .padding(horizontal = 13.dp, vertical = 7.dp)
+
+            // Clean horizontally scrollable filter pills (no scrollbar, single-line on every screen size!)
+            androidx.compose.foundation.lazy.LazyRow(
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text("Manage", color = Color(0xFF5AC8FA), fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+                items(count = 3) { idx ->
+                    val (key, label, activeColor) = when (idx) {
+                        0 -> Triple("ALL", "All (${oneDriveSongs.size + telegramSongs.size})", AppleRed)
+                        1 -> Triple("ONEDRIVE", "OneDrive (${oneDriveSongs.size})", Color(0xFF28A8EA))
+                        else -> Triple("TELEGRAM", "Telegram (${telegramSongs.size})", Color(0xFF38A7E5))
+                    }
+                    val selected = filter == key
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(if (selected) activeColor else AppleCard)
+                            .clickable { filter = key }
+                            .padding(horizontal = 14.dp, vertical = 8.dp)
+                    ) {
+                        Text(
+                            label,
+                            color = Color.White,
+                            fontSize = 13.sp,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+            }
+
+            if (shownSongs.isEmpty()) {
+                Box(
+                    modifier = Modifier.weight(1f).fillMaxWidth().padding(32.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        if (searchQuery.isNotBlank()) "No songs matching \"${searchQuery.trim()}\""
+                        else "No synced songs here yet. Tap Manage to connect or sync OneDrive / Telegram.",
+                        color = AppleTextSecondary,
+                        fontSize = 14.sp,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            } else {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    contentPadding = PaddingValues(bottom = bottomPadding.calculateBottomPadding() + 78.dp)
+                ) {
+                    itemsIndexed(shownSongs, key = { idx, s -> "st_${s.id}_$idx" }) { idx, song ->
+                        val src = if (song.cloudProvider == "onedrive") "OneDrive" else "Telegram"
+                        SongRowItem(
+                            song = song,
+                            isCurrentSong = song.id == currentSongId,
+                            isPlaying = isPlaying,
+                            trailingSubtitle = "${song.artist} · $src · ${song.formattedDuration}",
+                            onClick = { onPlaySongs(shownSongs, idx) },
+                            onMoreClick = { onSongMore(song) }
+                        )
+                    }
+                }
             }
         }
 
+        // Sleek bottom-right floating Search button / expanding pill (lifted above mini-player & keyboard!)
+        val fabBottom = if (imeOpen) 12.dp else bottomPadding.calculateBottomPadding() + 14.dp
         if (isSearchOpen) {
             Row(
                 modifier = Modifier
+                    .align(Alignment.BottomCenter)
                     .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .imePadding()
                     .padding(horizontal = 16.dp)
-                    .padding(bottom = 8.dp)
-                    .height(38.dp)
-                    .clip(RoundedCornerShape(11.dp))
-                    .background(Color(0xFF1C1C1E))
-                    .padding(horizontal = 12.dp),
+                    .padding(bottom = fabBottom)
+                    .height(48.dp)
+                    .clip(RoundedCornerShape(24.dp))
+                    .background(Color(0xF51C1C1E))
+                    .border(0.75.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(24.dp))
+                    .padding(start = 14.dp, end = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(Icons.Rounded.Search, contentDescription = null, tint = AppleTextSecondary, modifier = Modifier.size(18.dp))
+                Icon(
+                    Icons.Rounded.Search,
+                    contentDescription = null,
+                    tint = Color.White.copy(alpha = 0.72f),
+                    modifier = Modifier.size(20.dp)
+                )
                 Spacer(Modifier.width(8.dp))
                 Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                     if (searchQuery.isEmpty()) {
@@ -2213,7 +2301,7 @@ private fun StreamsHubScreen(
                                 else -> "Search all streams…"
                             },
                             color = AppleTextSecondary,
-                            fontSize = 14.sp,
+                            fontSize = 14.5.sp,
                             maxLines = 1
                         )
                     }
@@ -2221,88 +2309,51 @@ private fun StreamsHubScreen(
                         value = searchQuery,
                         onValueChange = { searchQuery = it },
                         singleLine = true,
-                        textStyle = TextStyle(color = Color.White, fontSize = 14.sp),
+                        textStyle = TextStyle(color = Color.White, fontSize = 14.5.sp),
                         cursorBrush = SolidColor(AppleRed),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .focusRequester(focusRequester)
                     )
                 }
-                if (searchQuery.isNotEmpty()) {
-                    Spacer(Modifier.width(6.dp))
+                IconButton(
+                    onClick = {
+                        if (searchQuery.isNotEmpty()) {
+                            searchQuery = ""
+                        } else {
+                            focusManager.clearFocus()
+                            keyboard?.hide()
+                            isSearchOpen = false
+                        }
+                    },
+                    modifier = Modifier.size(34.dp)
+                ) {
                     Icon(
                         Icons.Rounded.Close,
-                        contentDescription = "Clear search",
-                        tint = AppleTextSecondary,
-                        modifier = Modifier
-                            .size(18.dp)
-                            .clickable { searchQuery = "" }
+                        contentDescription = if (searchQuery.isNotEmpty()) "Clear search" else "Close search",
+                        tint = Color.White.copy(alpha = 0.8f),
+                        modifier = Modifier.size(18.dp)
                     )
                 }
-            }
-        }
-
-        // Clean horizontally scrollable filter pills (no scrollbar, single-line on every screen size!)
-        androidx.compose.foundation.lazy.LazyRow(
-            modifier = Modifier.fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            items(
-                count = 3
-            ) { idx ->
-                val (key, label, activeColor) = when (idx) {
-                    0 -> Triple("ALL", "All (${oneDriveSongs.size + telegramSongs.size})", AppleRed)
-                    1 -> Triple("ONEDRIVE", "OneDrive (${oneDriveSongs.size})", Color(0xFF28A8EA))
-                    else -> Triple("TELEGRAM", "Telegram (${telegramSongs.size})", Color(0xFF38A7E5))
-                }
-                val selected = filter == key
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(20.dp))
-                        .background(if (selected) activeColor else AppleCard)
-                        .clickable { filter = key }
-                        .padding(horizontal = 14.dp, vertical = 8.dp)
-                ) {
-                    Text(
-                        label,
-                        color = Color.White,
-                        fontSize = 13.sp,
-                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                        maxLines = 1,
-                        softWrap = false
-                    )
-                }
-            }
-        }
-
-        if (shownSongs.isEmpty()) {
-            Box(
-                modifier = Modifier.weight(1f).fillMaxWidth().padding(32.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    if (searchQuery.isNotBlank()) "No songs matching \"${searchQuery.trim()}\""
-                    else "No synced songs here yet. Tap Manage to connect or sync OneDrive / Telegram.",
-                    color = AppleTextSecondary,
-                    fontSize = 14.sp,
-                    textAlign = TextAlign.Center
-                )
             }
         } else {
-            LazyColumn(
-                modifier = Modifier.weight(1f).fillMaxWidth(),
-                contentPadding = PaddingValues(bottom = bottomPadding.calculateBottomPadding() + 28.dp)
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 18.dp, bottom = bottomPadding.calculateBottomPadding() + 14.dp)
+                    .size(52.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xEB222226))
+                    .border(0.75.dp, Color.White.copy(alpha = 0.16f), CircleShape)
+                    .clickable { isSearchOpen = true },
+                contentAlignment = Alignment.Center
             ) {
-                itemsIndexed(shownSongs, key = { idx, s -> "st_${s.id}_$idx" }) { idx, song ->
-                    val src = if (song.cloudProvider == "onedrive") "OneDrive" else "Telegram"
-                    SongRowItem(
-                        song = song,
-                        isCurrentSong = song.id == currentSongId,
-                        isPlaying = isPlaying,
-                        trailingSubtitle = "${song.artist} · $src · ${song.formattedDuration}",
-                        onClick = { onPlaySongs(shownSongs, idx) },
-                        onMoreClick = { onSongMore(song) }
-                    )
-                }
+                Icon(
+                    Icons.Rounded.Search,
+                    contentDescription = "Search streams",
+                    tint = Color.White,
+                    modifier = Modifier.size(23.dp)
+                )
             }
         }
     }
