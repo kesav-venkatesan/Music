@@ -271,6 +271,29 @@ fun SongActionsBottomSheet(
                             )
                         }
                     }
+                    if (song.cloudProvider != "onedrive" && allowCloudWrite) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 4.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Color(0xFF132A3A))
+                                .clickable(onClick = onUploadToCloud)
+                                .padding(horizontal = 16.dp, vertical = 13.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Rounded.CloudUpload, null, tint = Color(0xFF0A84FF), modifier = Modifier.size(22.dp))
+                            Spacer(Modifier.width(14.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Upload to OneDrive", color = Color.White, fontSize = 15.5.sp, fontWeight = FontWeight.Bold)
+                                Text(
+                                    "Send straight from Telegram — no local download",
+                                    color = AppleTextSecondary,
+                                    fontSize = 11.5.sp
+                                )
+                            }
+                        }
+                    }
                 } else if (allowCloudWrite) {
                     Row(
                         modifier = Modifier
@@ -1043,44 +1066,46 @@ fun UploadToCloudDialog(
                         }
                     }
                 } else {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(if (inTelegram) AppleCardElevated.copy(alpha = 0.6f) else Color(0xFF1A3242))
-                            .clickable(enabled = !isUploading, onClick = onUploadTelegram)
-                            .padding(horizontal = 14.dp, vertical = 13.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(Icons.Rounded.Forum, null, tint = Color(0xFF38A7E5), modifier = Modifier.size(22.dp))
-                        Spacer(Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                if (!telegramUpgradeNote.isNullOrBlank()) "Upgrade in Telegram Channel" else "Telegram Channel",
-                                color = Color.White,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Text(
-                                when {
-                                    !telegramUpgradeNote.isNullOrBlank() && tgParts > 1 ->
-                                        "$telegramUpgradeNote · Splits into $tgParts parts"
-                                    !telegramUpgradeNote.isNullOrBlank() ->
-                                        "$telegramUpgradeNote · Replaces old ID"
-                                    inTelegram -> "Already present (same or higher quality)"
-                                    tgParts > 1 -> "Auto-splits into $tgParts parts (18 MB each) · Rejoins in app"
-                                    else -> "Direct audio · Private Channel"
-                                },
-                                color = when {
-                                    !telegramUpgradeNote.isNullOrBlank() -> Color(0xFF30D158)
-                                    inTelegram -> Color(0xFFFF9F0A)
-                                    tgParts > 1 -> Color(0xFF5AC8FA)
-                                    else -> AppleTextSecondary
-                                },
-                                fontSize = 11.5.sp
-                            )
+                    if (!song.isCloudStream) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(if (inTelegram) AppleCardElevated.copy(alpha = 0.6f) else Color(0xFF1A3242))
+                                .clickable(enabled = !isUploading, onClick = onUploadTelegram)
+                                .padding(horizontal = 14.dp, vertical = 13.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Rounded.Forum, null, tint = Color(0xFF38A7E5), modifier = Modifier.size(22.dp))
+                            Spacer(Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    if (!telegramUpgradeNote.isNullOrBlank()) "Upgrade in Telegram Channel" else "Telegram Channel",
+                                    color = Color.White,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    when {
+                                        !telegramUpgradeNote.isNullOrBlank() && tgParts > 1 ->
+                                            "$telegramUpgradeNote · Splits into $tgParts parts"
+                                        !telegramUpgradeNote.isNullOrBlank() ->
+                                            "$telegramUpgradeNote · Replaces old ID"
+                                        inTelegram -> "Already present (same or higher quality)"
+                                        tgParts > 1 -> "Auto-splits into $tgParts parts (18 MB each) · Rejoins in app"
+                                        else -> "Direct audio · Private Channel"
+                                    },
+                                    color = when {
+                                        !telegramUpgradeNote.isNullOrBlank() -> Color(0xFF30D158)
+                                        inTelegram -> Color(0xFFFF9F0A)
+                                        tgParts > 1 -> Color(0xFF5AC8FA)
+                                        else -> AppleTextSecondary
+                                    },
+                                    fontSize = 11.5.sp
+                                )
+                            }
+                            if (inTelegram) Icon(Icons.Rounded.Check, null, tint = Color(0xFFFF9F0A), modifier = Modifier.size(18.dp))
                         }
-                        if (inTelegram) Icon(Icons.Rounded.Check, null, tint = Color(0xFFFF9F0A), modifier = Modifier.size(18.dp))
                     }
 
                     Row(

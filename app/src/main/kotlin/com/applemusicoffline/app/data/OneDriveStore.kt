@@ -931,15 +931,99 @@ object OneDriveStore {
         obj.has("deleted") && !obj.isNull("deleted")
     }.getOrDefault(false)
 
+    /**
+     * Produces normalized song-name keys for matching across Telegram <-> OneDrive
+     * (strips track numbers like "01 - ", file extensions, and "(From \"Movie\")" tags).
+     */
+    fun normalizedNameKeysForSong(song: Song): Set<String> {
+        val out = linkedSetOf<String>()
+        fun addCleaned(raw: String) {
+            val s = raw.trim()
+            if (s.isBlank()) return
+            val noFrom = s.replace(Regex("""[\(\[\{]\s*from\s+[^\)\]\}]*[\)\]\}]""", RegexOption.IGNORE_CASE), " ")
+            val noTrackNum = noFrom.replace(Regex("""^\d{1,3}\s*[-._)\]]\s*"""), "")
+            val k1 = norm(SmartMetadataScanner.cleanSongTitleOnly(s))
+            val k2 = norm(noFrom)
+            val k3 = norm(noTrackNum)
+            if (k1.length >= 2) out.add(k1)
+            if (k2.length >= 2) out.add(k2)
+            if (k3.length >= 2) out.add(k3)
+        }
+        addCleaned(song.title)
+        addCleaned(song.displayName.substringBeforeLast('.'))
+        return out
+    }
+
+    fun buildNormalizedNameSet(songs: List<Song>, targetAccountId: String? = null): MutableSet<String> {
+        val set = mutableSetOf<String>()
+        for (s in songs) {
+            if (!targetAccountId.isNullOrBlank() && s.oneDriveAccountId != targetAccountId) continue
+            set.addAll(normalizedNameKeysForSong(s))
+        }
+        return set
+    }
+
     private fun findCachedMatches(context: Context, song: Song, targetAccountId: String? = null): List<Song> {
-        val normTitle = norm(song.title)
-        val normFile = norm(song.displayName.substringBeforeLast('.'))
+        val songKeys = normalizedNameKeysForSong(song)
+        if (songKeys.isEmpty()) return emptyList()
         return loadCachedSongs(context).filter { existing ->
             if (!targetAccountId.isNullOrBlank() && existing.oneDriveAccountId != targetAccountId) return@filter false
-            val et = norm(existing.title)
-            val ef = norm(existing.displayName.substringBeforeLast('.'))
-            (normTitle.isNotBlank() && et == normTitle) || (normFile.isNotBlank() && ef == normFile)
+            normalizedNameKeysForSong(existing).any { it in songKeys }
         }
+    }
+
+    /**
+     * Fast NAME-FIRST live check against OneDrive (BEFORE downloading bytes from Telegram!):
+     * checks synced cache + target upload path + Graph search query so existing songs skip downloading completely.
+     */
+    suspend fun isSongPresentByNameLive(
+        context: Context,
+        song: Song,
+        targetAccountId: String? = null
+    ): OneDriveLivePresence = withContext(Dispatchers.IO) {
+        val baseCheck = checkSongPresentLive(context, song, targetAccountId)
+        if (baseCheck.exists) return@withContext baseCheck
+
+        val accounts = loadAccounts(context).filter { acc ->
+            acc.isSignedIn && (targetAccountId.isNullOrBlank() || acc.accountId == targetAccountId)
+        }
+        val targetKeys = normalizedNameKeysForSong(song)
+        val searchTerm = SmartMetadataScanner.cleanSongTitleOnly(song.title)
+            .ifBlank { song.title }
+            .replace(Regex("""['"]"""), "")
+            .trim()
+        if (searchTerm.length < 2 || accounts.isEmpty()) return@withContext baseCheck
+
+        for (acc in accounts) {
+            val token = ensureValidAccessToken(context, acc.accountId) ?: continue
+            val encQ = URLEncoder.encode(searchTerm, "UTF-8").replace("+", "%20")
+            val searchUrl = "https://graph.microsoft.com/v1.0/me/drive/root/search(q='$encQ')?\$top=15&\$select=id,name,file,deleted"
+            runCatching {
+                val (code, body) = getJson(searchUrl, token)
+                if (code !in 200..299) return@runCatching
+                val arr = JSONObject(body).optJSONArray("value") ?: return@runCatching
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    if (item.has("deleted") && !item.isNull("deleted")) continue
+                    val fname = item.optString("name").trim()
+                    val mimeRaw = item.optJSONObject("file")?.optString("mimeType").orEmpty()
+                    if (!isAudioFile(fname, mimeRaw)) continue
+                    val stem = fname.substringBeforeLast('.')
+                        .replace(Regex("""^\d{1,3}\s*[-._)\]]\s*"""), "")
+                    val itemKey = norm(SmartMetadataScanner.cleanSongTitleOnly(stem))
+                    val rawKey = norm(stem)
+                    if ((itemKey.length >= 2 && itemKey in targetKeys) || (rawKey.length >= 2 && rawKey in targetKeys)) {
+                        return@withContext OneDriveLivePresence(
+                            exists = true,
+                            accountLabel = acc.label,
+                            prunedStaleCount = baseCheck.prunedStaleCount,
+                            checkedLive = true
+                        )
+                    }
+                }
+            }
+        }
+        baseCheck
     }
 
     /**
@@ -1026,12 +1110,13 @@ object OneDriveStore {
         context: Context,
         song: Song,
         accountId: String? = null,
+        overrideSourceFile: File? = null,
         onProgress: (Int) -> Unit = {}
     ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
         val acc = getAccount(context, accountId)
             ?: return@withContext false to "Sign in to OneDrive in Settings first."
         if (!acc.isSignedIn) return@withContext false to "Sign in to ${acc.label} first."
-        val livePresence = checkSongPresentLive(context, song, acc.accountId)
+        val livePresence = isSongPresentByNameLive(context, song, acc.accountId)
         if (livePresence.exists) {
             return@withContext false to "This song is already present in ${livePresence.accountLabel ?: acc.label}."
         }
@@ -1042,15 +1127,16 @@ object OneDriveStore {
         val folderPrefix = acc.folderPath.trim('/').let { if (it.isNotBlank()) "$it/" else "" }
         val encodedPath = encodeDrivePath(folderPrefix + safeName)
 
-        // Embed the EXACT edited metadata & cover image into the .mp3/.flac file bytes themselves
-        // so anyone downloading directly from OneDrive gets the updated tags & cover!
-        val taggedFile = AudioTagEmbedder.createTaggedCopyIfSupported(context, song)
-        val localSize = taggedFile?.length() ?: if (song.sizeBytes > 0L) song.sizeBytes else {
-            runCatching { context.contentResolver.openAssetFileDescriptor(song.uri, "r")?.use { it.length } ?: -1L }.getOrDefault(-1L)
-        }
+        // When forwarding directly from Telegram cache, read from overrideSourceFile (never touch MediaStore!).
+        val taggedFile = if (overrideSourceFile != null) null else AudioTagEmbedder.createTaggedCopyIfSupported(context, song)
+        val activeFile = taggedFile ?: overrideSourceFile
+        val localSize = activeFile?.takeIf { it.exists() && it.length() > 0L }?.length()
+            ?: if (song.sizeBytes > 0L) song.sizeBytes else {
+                runCatching { context.contentResolver.openAssetFileDescriptor(song.uri, "r")?.use { it.length } ?: -1L }.getOrDefault(-1L)
+            }
         if (localSize <= 0L) {
             taggedFile?.delete()
-            return@withContext false to "Could not read local audio file size."
+            return@withContext false to "Could not read audio file size."
         }
 
         val sessionUrl = "https://graph.microsoft.com/v1.0/me/drive/root:/$encodedPath:/createUploadSession"
@@ -1093,7 +1179,12 @@ object OneDriveStore {
         var finalChunkBody = ""
         try {
             runCatching {
-                AudioTagEmbedder.openStreamForUpload(context, song, taggedFile)?.use { inp ->
+                val inputStream = if (activeFile != null && activeFile.exists()) {
+                    activeFile.inputStream()
+                } else {
+                    AudioTagEmbedder.openStreamForUpload(context, song, taggedFile)
+                }
+                inputStream?.use { inp ->
                     val buffer = ByteArray(CHUNK_SIZE_BYTES)
                     var offset = 0L
                     while (offset < localSize) {

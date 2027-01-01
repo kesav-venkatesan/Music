@@ -62,11 +62,12 @@ data class CloudUploadQueueItem(
     val id: String,
     val title: String,
     val destination: String,
-    val status: String, // "UPLOADING", "COMPLETED", "FAILED"
+    val status: String, // "UPLOADING", "COMPLETED", "FAILED", "SKIPPED"
     val progressPct: Int = 0,
     val message: String = "",
     val timestampMs: Long = System.currentTimeMillis(),
-    val retrySongId: Long? = null
+    val retrySongId: Long? = null,
+    val accountId: String? = null
 )
 
 data class AppNoticeBanner(
@@ -156,6 +157,7 @@ data class AppUiState(
     val firebaseConfig: com.applemusicoffline.app.data.FirebaseCatalogConfig = com.applemusicoffline.app.data.FirebaseCatalogConfig(),
     val isSyncingFirebase: Boolean = false,
     val lastFirebaseMessage: String? = null,
+    val isBatchTransferringToOneDrive: Boolean = false,
     val oneDriveConfig: com.applemusicoffline.app.data.OneDriveConfig = com.applemusicoffline.app.data.OneDriveConfig(),
     val oneDriveAccounts: List<com.applemusicoffline.app.data.OneDriveAccount> = emptyList(),
     val oneDriveDevicePrompt: com.applemusicoffline.app.data.OneDriveDeviceCodePrompt? = null,
@@ -1880,10 +1882,13 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             showToast("Read-only access: cloud upload is disabled by the sender.")
             return
         }
-        if (song.isCloudStream) return
-        val tgCheck = com.applemusicoffline.app.data.TelegramChannelStore.checkQualityUpgrade(app, song)
-        val inTgBlocked = tgCheck.existing != null && !tgCheck.shouldUpgrade
-        val upgradeNote = if (tgCheck.existing != null && tgCheck.shouldUpgrade) {
+        // Allow direct Telegram -> OneDrive upload without downloading to local first!
+        if (song.cloudProvider == "onedrive" || song.relativePath.startsWith("Telegram MTProto Stream", ignoreCase = true)) {
+            return
+        }
+        val tgCheck = if (!song.isCloudStream) com.applemusicoffline.app.data.TelegramChannelStore.checkQualityUpgrade(app, song) else null
+        val inTgBlocked = song.isCloudStream || (tgCheck?.existing != null && !tgCheck.shouldUpgrade)
+        val upgradeNote = if (tgCheck != null && tgCheck.existing != null && tgCheck.shouldUpgrade) {
             "Upgrade quality: ${tgCheck.existingLabel} → ${tgCheck.incomingLabel}"
         } else null
         val hasOdAccount = com.applemusicoffline.app.data.OneDriveStore.loadAccounts(app).any { it.isSignedIn }
@@ -1900,7 +1905,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (hasOdAccount) {
             viewModelScope.launch {
-                val live = com.applemusicoffline.app.data.OneDriveStore.checkSongPresentLive(app, song)
+                val live = com.applemusicoffline.app.data.OneDriveStore.isSongPresentByNameLive(app, song)
                 if (live.prunedStaleCount > 0) repository.refreshMetadataOnly()
                 _ui.update { state ->
                     if (state.uploadTargetSong?.id == song.id) {
@@ -2226,7 +2231,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                         progressPct = o.optInt("progressPct", 0),
                         message = msg,
                         timestampMs = o.optLong("timestampMs", 0L),
-                        retrySongId = o.optLong("retrySongId", 0L).takeIf { it != 0L }
+                        retrySongId = o.optLong("retrySongId", 0L).takeIf { it != 0L },
+                        accountId = o.optString("accountId").takeIf { it.isNotBlank() }
                     )
                 )
             }
@@ -2246,6 +2252,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     put("message", it.message)
                     put("timestampMs", it.timestampMs)
                     if (it.retrySongId != null) put("retrySongId", it.retrySongId)
+                    if (!it.accountId.isNullOrBlank()) put("accountId", it.accountId)
                 })
             }
             prefs.edit().putString("cloud_upload_queue_json", arr.toString()).apply()
@@ -2261,16 +2268,51 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun openUploadQueueSong(item: CloudUploadQueueItem) {
+        val prefersTelegram = item.destination.contains("from Telegram", ignoreCase = true)
+        val all = repository.songs.value
+        val byId = item.retrySongId?.let { sid -> all.firstOrNull { it.id == sid } }
+        val target = byId ?: run {
+            val normTitle = item.title.lowercase().replace(Regex("""[^a-z0-9]"""), "")
+            val matches = all.filter { s ->
+                s.title.lowercase().replace(Regex("""[^a-z0-9]"""), "") == normTitle
+            }
+            if (prefersTelegram) matches.firstOrNull { it.isCloudStream && it.cloudProvider != "onedrive" } ?: matches.firstOrNull()
+            else matches.firstOrNull { !it.isCloudStream } ?: matches.firstOrNull()
+        }
+        if (target == null) {
+            showToast("Song \"${item.title}\" not found in library.")
+            return
+        }
+        _ui.update { it.copy(showDownloadQueueSheet = false, showNowPlaying = true) }
+        playback.playSongNow(target)
+    }
+
     fun retryCloudUpload(item: CloudUploadQueueItem) {
-        val sid = item.retrySongId ?: return
-        val song = repository.songs.value.firstOrNull { it.id == sid }
+        val all = repository.songs.value
+        val prefersTelegram = item.destination.contains("from Telegram", ignoreCase = true)
+        val byId = item.retrySongId?.let { sid -> all.firstOrNull { it.id == sid } }
+        val song = byId ?: run {
+            val normTitle = item.title.lowercase().replace(Regex("""[^a-z0-9]"""), "")
+            val matches = all.filter { s ->
+                s.title.lowercase().replace(Regex("""[^a-z0-9]"""), "") == normTitle
+            }
+            if (prefersTelegram) matches.firstOrNull { it.isCloudStream && it.cloudProvider != "onedrive" } ?: matches.firstOrNull()
+            else matches.firstOrNull { !it.isCloudStream } ?: matches.firstOrNull()
+        }
         if (song == null) {
-            showToast("Local song file not found — re-select it to upload.")
+            showToast("Song not found — open it from your library to re-upload.")
             return
         }
         removeCloudUploadItem(item.id)
-        if (item.destination.contains("OneDrive", ignoreCase = true)) uploadSongToOneDriveCloud(song)
-        else uploadSongToTelegramCloud(song)
+        when {
+            prefersTelegram || (song.isCloudStream && item.destination.contains("OneDrive", ignoreCase = true)) ->
+                uploadTelegramSongToOneDrive(song, item.accountId)
+            item.destination.contains("OneDrive", ignoreCase = true) ->
+                uploadSongToOneDriveCloud(song, item.accountId)
+            else ->
+                uploadSongToTelegramCloud(song)
+        }
     }
 
     fun removeCloudUploadItem(id: String) {
@@ -2546,18 +2588,37 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private val batchOdTransferMutex = kotlinx.coroutines.sync.Mutex()
+
     fun uploadSongToOneDriveCloud(song: Song, accountId: String? = null) {
         if (!com.applemusicoffline.app.data.AppSettingsBackupManager.isCloudWriteAllowed(app)) {
             showToast("Read-only access: cloud upload is disabled by the sender.")
             return
         }
         val latestSong = repository.songs.value.firstOrNull { it.id == song.id } ?: song
+        if (latestSong.isCloudStream && latestSong.cloudProvider != "onedrive") {
+            uploadTelegramSongToOneDrive(latestSong, accountId)
+            return
+        }
         val targetAcc = com.applemusicoffline.app.data.OneDriveStore.getAccount(app, accountId)
         val accLabel = targetAcc?.label?.ifBlank { targetAcc.userDisplayName.ifBlank { "OneDrive" } } ?: "OneDrive"
-        // Always verify live against the chosen OneDrive account in background!
+        val destName = "Local → $accLabel"
         _ui.update { it.copy(uploadTargetSong = null, isCheckingOneDrive = false, isUploadingToCloud = false) }
         showToast("Uploading \"${latestSong.title}\" to $accLabel…")
         val notifId = uploadNotifIdGen.getAndIncrement()
+        val uploadId = "od_up_${latestSong.id}_$notifId"
+        upsertCloudUploadItem(
+            CloudUploadQueueItem(
+                id = uploadId,
+                title = latestSong.title,
+                destination = destName,
+                status = "UPLOADING",
+                progressPct = 0,
+                message = "Checking $accLabel…",
+                retrySongId = latestSong.id,
+                accountId = targetAcc?.accountId
+            )
+        )
         com.applemusicoffline.app.data.CloudUploadNotifier.showProgress(app, notifId, latestSong.title, accLabel, 0)
         uploadScope.launch {
             val cachedBefore = com.applemusicoffline.app.data.OneDriveStore.loadCachedSongs(app).size
@@ -2566,8 +2627,37 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 song = latestSong,
                 accountId = targetAcc?.accountId
             ) { pct ->
+                upsertCloudUploadItem(
+                    CloudUploadQueueItem(
+                        id = uploadId,
+                        title = latestSong.title,
+                        destination = destName,
+                        status = "UPLOADING",
+                        progressPct = pct,
+                        message = "Uploading ($pct%)",
+                        retrySongId = latestSong.id,
+                        accountId = targetAcc?.accountId
+                    )
+                )
                 com.applemusicoffline.app.data.CloudUploadNotifier.showProgress(app, notifId, latestSong.title, accLabel, pct)
             }
+            val alreadyPresent = !ok && msg.contains("already present", ignoreCase = true)
+            upsertCloudUploadItem(
+                CloudUploadQueueItem(
+                    id = uploadId,
+                    title = latestSong.title,
+                    destination = destName,
+                    status = when {
+                        ok -> "COMPLETED"
+                        alreadyPresent -> "SKIPPED"
+                        else -> "FAILED"
+                    },
+                    progressPct = if (ok || alreadyPresent) 100 else 0,
+                    message = msg,
+                    retrySongId = latestSong.id,
+                    accountId = targetAcc?.accountId
+                )
+            )
             com.applemusicoffline.app.data.CloudUploadNotifier.showComplete(app, notifId, latestSong.title, accLabel, ok, msg)
             if (ok) {
                 if (targetAcc != null) {
@@ -2582,7 +2672,297 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 if (cachedAfter != cachedBefore) repository.refreshMetadataOnly()
             }
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
-                showToast(if (ok) "Okay, upload success ($accLabel)! $msg" else msg)
+                showToast(if (ok) "Saved to $accLabel ✓" else msg)
+            }
+        }
+    }
+
+    /**
+     * Streams a Telegram song directly into private temp cache and uploads it straight to OneDrive
+     * (NEVER saves to local MediaStore/Music!). Always checks OneDrive BY SONG NAME FIRST so
+     * zero Telegram data is wasted if the song already exists in OneDrive.
+     */
+    fun uploadTelegramSongToOneDrive(song: Song, accountId: String? = null) {
+        if (!com.applemusicoffline.app.data.AppSettingsBackupManager.isCloudWriteAllowed(app)) {
+            showToast("Read-only access: cloud upload is disabled.")
+            return
+        }
+        val latestSong = repository.songs.value.firstOrNull { it.id == song.id } ?: song
+        val targetAcc = com.applemusicoffline.app.data.OneDriveStore.getAccount(app, accountId)
+        val accLabel = targetAcc?.label?.ifBlank { targetAcc.userDisplayName.ifBlank { "OneDrive" } } ?: "OneDrive"
+        if (targetAcc == null || !targetAcc.isSignedIn) {
+            showToast("Sign in to OneDrive in Settings first.")
+            return
+        }
+        val destName = "Telegram → $accLabel (from Telegram)"
+        _ui.update { it.copy(uploadTargetSong = null, isCheckingOneDrive = false, isUploadingToCloud = false) }
+        val notifId = uploadNotifIdGen.getAndIncrement()
+        val uploadId = "tg_od_${latestSong.id}_$notifId"
+        upsertCloudUploadItem(
+            CloudUploadQueueItem(
+                id = uploadId,
+                title = latestSong.title,
+                destination = destName,
+                status = "UPLOADING",
+                progressPct = 0,
+                message = "Checking $accLabel by song name…",
+                retrySongId = latestSong.id,
+                accountId = targetAcc.accountId
+            )
+        )
+        showToast("Checking $accLabel before fetching…")
+        uploadScope.launch {
+            val preCheck = com.applemusicoffline.app.data.OneDriveStore.isSongPresentByNameLive(
+                app,
+                latestSong,
+                targetAcc.accountId
+            )
+            if (preCheck.exists) {
+                val msg = "Already present in ${preCheck.accountLabel ?: accLabel} (skipped download)"
+                upsertCloudUploadItem(
+                    CloudUploadQueueItem(
+                        id = uploadId,
+                        title = latestSong.title,
+                        destination = destName,
+                        status = "SKIPPED",
+                        progressPct = 100,
+                        message = msg,
+                        retrySongId = latestSong.id,
+                        accountId = targetAcc.accountId
+                    )
+                )
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                    showToast(msg)
+                }
+                return@launch
+            }
+            upsertCloudUploadItem(
+                CloudUploadQueueItem(
+                    id = uploadId,
+                    title = latestSong.title,
+                    destination = destName,
+                    status = "UPLOADING",
+                    progressPct = 5,
+                    message = "Fetching from Telegram…",
+                    retrySongId = latestSong.id,
+                    accountId = targetAcc.accountId
+                )
+            )
+            com.applemusicoffline.app.data.CloudUploadNotifier.showProgress(app, notifId, latestSong.title, accLabel, 5)
+            val (cachedFile, fetchErr) = com.applemusicoffline.app.data.TelegramChannelStore.fetchStreamToTempCache(app, latestSong)
+            if (cachedFile == null || !cachedFile.exists()) {
+                val err = fetchErr ?: "Could not fetch audio from Telegram"
+                upsertCloudUploadItem(
+                    CloudUploadQueueItem(
+                        id = uploadId,
+                        title = latestSong.title,
+                        destination = destName,
+                        status = "FAILED",
+                        progressPct = 0,
+                        message = err,
+                        retrySongId = latestSong.id,
+                        accountId = targetAcc.accountId
+                    )
+                )
+                com.applemusicoffline.app.data.CloudUploadNotifier.showComplete(app, notifId, latestSong.title, accLabel, false, err)
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { showToast(err) }
+                return@launch
+            }
+            val (ok, msg) = com.applemusicoffline.app.data.OneDriveStore.uploadSongToOneDrive(
+                context = app,
+                song = latestSong,
+                accountId = targetAcc.accountId,
+                overrideSourceFile = cachedFile
+            ) { pct ->
+                upsertCloudUploadItem(
+                    CloudUploadQueueItem(
+                        id = uploadId,
+                        title = latestSong.title,
+                        destination = destName,
+                        status = "UPLOADING",
+                        progressPct = (15 + (pct * 85) / 100).coerceIn(15, 99),
+                        message = "Uploading to $accLabel ($pct%)",
+                        retrySongId = latestSong.id,
+                        accountId = targetAcc.accountId
+                    )
+                )
+                com.applemusicoffline.app.data.CloudUploadNotifier.showProgress(app, notifId, latestSong.title, accLabel, pct)
+            }
+            val alreadyPresent = !ok && msg.contains("already present", ignoreCase = true)
+            upsertCloudUploadItem(
+                CloudUploadQueueItem(
+                    id = uploadId,
+                    title = latestSong.title,
+                    destination = destName,
+                    status = when {
+                        ok -> "COMPLETED"
+                        alreadyPresent -> "SKIPPED"
+                        else -> "FAILED"
+                    },
+                    progressPct = if (ok || alreadyPresent) 100 else 0,
+                    message = msg,
+                    retrySongId = latestSong.id,
+                    accountId = targetAcc.accountId
+                )
+            )
+            com.applemusicoffline.app.data.CloudUploadNotifier.showComplete(app, notifId, latestSong.title, accLabel, ok, msg)
+            if (ok) {
+                com.applemusicoffline.app.data.OneDriveStore.syncSingleAccount(app, targetAcc.accountId)
+                repository.refreshMetadataOnly()
+                autoClearMatchingRequests(latestSong)
+            }
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                showToast(if (ok) "Saved to $accLabel ✓" else msg)
+            }
+        }
+    }
+
+    /**
+     * One-tap Telegram playlist -> OneDrive transfer:
+     * Fetches the live OneDrive audio list ONCE first, checks EVERY song BY NAME before fetching
+     * any Telegram bytes (0 data wasted for songs already in OneDrive!), and sequentially uploads
+     * only the missing songs — double-checking OneDrive live again right before each upload.
+     */
+    fun transferAllTelegramSongsToOneDrive(telegramSongs: List<Song>, accountId: String? = null) {
+        if (!com.applemusicoffline.app.data.AppSettingsBackupManager.isCloudWriteAllowed(app)) {
+            showToast("Read-only access: cloud transfer is disabled.")
+            return
+        }
+        val targetAcc = com.applemusicoffline.app.data.OneDriveStore.getAccount(app, accountId)
+        if (targetAcc == null || !targetAcc.isSignedIn) {
+            showToast("Sign in to OneDrive in Settings first.")
+            return
+        }
+        if (telegramSongs.isEmpty()) {
+            showToast("No Telegram songs to transfer.")
+            return
+        }
+        if (_ui.value.isBatchTransferringToOneDrive) {
+            showToast("Transfer to OneDrive is already running — check Transfers.")
+            return
+        }
+        val accLabel = targetAcc.label.ifBlank { targetAcc.userDisplayName.ifBlank { "OneDrive" } }
+        val destName = "Telegram → $accLabel (from Telegram)"
+        _ui.update { it.copy(isBatchTransferringToOneDrive = true) }
+        showToast("Checking $accLabel song list first…")
+
+        uploadScope.launch {
+            batchOdTransferMutex.withLock {
+                try {
+                    com.applemusicoffline.app.data.OneDriveStore.syncSingleAccount(app, targetAcc.accountId)
+                    val existingKeys = com.applemusicoffline.app.data.OneDriveStore.buildNormalizedNameSet(
+                        com.applemusicoffline.app.data.OneDriveStore.loadCachedSongs(app),
+                        targetAcc.accountId
+                    )
+                    var uploaded = 0
+                    var skipped = 0
+                    var failed = 0
+                    for (song in telegramSongs) {
+                        val songKeys = com.applemusicoffline.app.data.OneDriveStore.normalizedNameKeysForSong(song)
+                        if (songKeys.any { it in existingKeys }) {
+                            skipped++
+                            continue
+                        }
+                        val notifId = uploadNotifIdGen.getAndIncrement()
+                        val uploadId = "tg_od_batch_${song.id}_$notifId"
+                        upsertCloudUploadItem(
+                            CloudUploadQueueItem(
+                                id = uploadId,
+                                title = song.title,
+                                destination = destName,
+                                status = "UPLOADING",
+                                progressPct = 5,
+                                message = "Fetching from Telegram…",
+                                retrySongId = song.id,
+                                accountId = targetAcc.accountId
+                            )
+                        )
+                        com.applemusicoffline.app.data.CloudUploadNotifier.showProgress(app, notifId, song.title, accLabel, 5)
+                        val (cachedFile, fetchErr) = com.applemusicoffline.app.data.TelegramChannelStore.fetchStreamToTempCache(app, song)
+                        if (cachedFile == null || !cachedFile.exists()) {
+                            failed++
+                            val err = fetchErr ?: "Could not fetch audio from Telegram"
+                            upsertCloudUploadItem(
+                                CloudUploadQueueItem(
+                                    id = uploadId,
+                                    title = song.title,
+                                    destination = destName,
+                                    status = "FAILED",
+                                    progressPct = 0,
+                                    message = err,
+                                    retrySongId = song.id,
+                                    accountId = targetAcc.accountId
+                                )
+                            )
+                            com.applemusicoffline.app.data.CloudUploadNotifier.showComplete(app, notifId, song.title, accLabel, false, err)
+                            continue
+                        }
+                        // Double-check live again right before uploading (exact safeguard requested!)
+                        val (ok, msg) = com.applemusicoffline.app.data.OneDriveStore.uploadSongToOneDrive(
+                            context = app,
+                            song = song,
+                            accountId = targetAcc.accountId,
+                            overrideSourceFile = cachedFile
+                        ) { pct ->
+                            upsertCloudUploadItem(
+                                CloudUploadQueueItem(
+                                    id = uploadId,
+                                    title = song.title,
+                                    destination = destName,
+                                    status = "UPLOADING",
+                                    progressPct = (15 + (pct * 85) / 100).coerceIn(15, 99),
+                                    message = "Uploading to $accLabel ($pct%)",
+                                    retrySongId = song.id,
+                                    accountId = targetAcc.accountId
+                                )
+                            )
+                            com.applemusicoffline.app.data.CloudUploadNotifier.showProgress(app, notifId, song.title, accLabel, pct)
+                        }
+                        val alreadyPresent = !ok && msg.contains("already present", ignoreCase = true)
+                        when {
+                            ok -> {
+                                uploaded++
+                                existingKeys.addAll(songKeys)
+                            }
+                            alreadyPresent -> {
+                                skipped++
+                                existingKeys.addAll(songKeys)
+                            }
+                            else -> failed++
+                        }
+                        upsertCloudUploadItem(
+                            CloudUploadQueueItem(
+                                id = uploadId,
+                                title = song.title,
+                                destination = destName,
+                                status = when {
+                                    ok -> "COMPLETED"
+                                    alreadyPresent -> "SKIPPED"
+                                    else -> "FAILED"
+                                },
+                                progressPct = if (ok || alreadyPresent) 100 else 0,
+                                message = msg,
+                                retrySongId = song.id,
+                                accountId = targetAcc.accountId
+                            )
+                        )
+                        com.applemusicoffline.app.data.CloudUploadNotifier.showComplete(app, notifId, song.title, accLabel, ok, msg)
+                    }
+                    if (uploaded > 0) {
+                        com.applemusicoffline.app.data.OneDriveStore.syncSingleAccount(app, targetAcc.accountId)
+                        repository.refreshMetadataOnly()
+                    }
+                    val summary = buildString {
+                        append("Saved $uploaded to $accLabel")
+                        if (skipped > 0) append(" · $skipped already present")
+                        if (failed > 0) append(" · $failed failed")
+                    }
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                        showToast(summary)
+                    }
+                } finally {
+                    _ui.update { it.copy(isBatchTransferringToOneDrive = false) }
+                }
             }
         }
     }

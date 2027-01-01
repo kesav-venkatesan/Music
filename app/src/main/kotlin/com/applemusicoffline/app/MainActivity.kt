@@ -34,6 +34,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -52,6 +54,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.LocalFireDepartment
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Icon
@@ -765,6 +768,54 @@ private fun AppleMusicOfflineApp(vm: MusicViewModel) {
                     onPlaySongs = { list, idx, sh -> vm.playback.playFromList(list, idx, sh) },
                     onSongMore = vm::openSongActions,
                     extraHeaderActions = {
+                        val signedInOd = ui.oneDriveAccounts.filter { it.isSignedIn }
+                        if (ui.cloudWriteAllowed && signedInOd.isNotEmpty() && cloudList.isNotEmpty()) {
+                            var showOdMenu by remember { mutableStateOf(false) }
+                            Box {
+                                IconButton(
+                                    onClick = {
+                                        if (signedInOd.size > 1) showOdMenu = true
+                                        else vm.transferAllTelegramSongsToOneDrive(cloudList, signedInOd.first().accountId)
+                                    },
+                                    enabled = !ui.isBatchTransferringToOneDrive
+                                ) {
+                                    if (ui.isBatchTransferringToOneDrive) {
+                                        CircularProgressIndicator(
+                                            color = Color(0xFF0A84FF),
+                                            strokeWidth = 2.dp,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    } else {
+                                        Icon(
+                                            Icons.Rounded.CloudUpload,
+                                            contentDescription = "Save all missing Telegram songs to OneDrive",
+                                            tint = Color(0xFF0A84FF)
+                                        )
+                                    }
+                                }
+                                DropdownMenu(
+                                    expanded = showOdMenu,
+                                    onDismissRequest = { showOdMenu = false },
+                                    containerColor = AppleCard
+                                ) {
+                                    signedInOd.forEach { acc ->
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    "Save missing to ${acc.label.ifBlank { acc.userDisplayName.ifBlank { "OneDrive" } }}",
+                                                    color = Color.White,
+                                                    fontSize = 14.sp
+                                                )
+                                            },
+                                            onClick = {
+                                                showOdMenu = false
+                                                vm.transferAllTelegramSongsToOneDrive(cloudList, acc.accountId)
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
                         if (ui.firebaseConfig.isConfigured) {
                             IconButton(
                                 onClick = { vm.syncFirebaseCatalog(silent = false) },
@@ -1343,6 +1394,7 @@ private fun AppleMusicOfflineApp(vm: MusicViewModel) {
             onRemove = vm::removeQueuedDownload,
             onPlayCompleted = vm::playCompletedQueuedDownload,
             onClearCompleted = vm::clearCompletedDownloads,
+            onOpenUpload = vm::openUploadQueueSong,
             onRetryUpload = vm::retryCloudUpload,
             onRemoveUpload = vm::removeCloudUploadItem,
             onClearCompletedUploads = vm::clearCompletedCloudUploads,
