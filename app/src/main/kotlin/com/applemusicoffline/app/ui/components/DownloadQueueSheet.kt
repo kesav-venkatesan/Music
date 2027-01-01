@@ -109,13 +109,16 @@ fun DownloadQueueBottomSheet(
     onPlayCompleted: (MusicDatabase.StoredDownloadItem) -> Unit,
     onClearCompleted: () -> Unit,
     onOpenUpload: (CloudUploadQueueItem) -> Unit = {},
+    onPauseUpload: (String) -> Unit = {},
+    onResumeUpload: (String) -> Unit = {},
+    onCancelUpload: (String) -> Unit = {},
     onRetryUpload: (CloudUploadQueueItem) -> Unit = {},
     onRemoveUpload: (String) -> Unit = {},
     onClearCompletedUploads: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     var activeTab by remember(initialTab) { mutableIntStateOf(initialTab) }
-    val activeUploadsCount = uploadQueue.count { it.status == "UPLOADING" }
+    val activeUploadsCount = uploadQueue.count { it.status == "UPLOADING" || it.status == "PAUSED" }
     val failedUploadsCount = uploadQueue.count { it.status == "FAILED" }
     val doneUploadsCount = uploadQueue.count { it.status == "COMPLETED" }
     val skippedUploadsCount = uploadQueue.count { it.status == "SKIPPED" }
@@ -202,7 +205,7 @@ fun DownloadQueueBottomSheet(
                         TextButton(onClick = onClearCompleted) {
                             Text("Clear Done", color = AppleRed, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
                         }
-                    } else if (activeTab == 1 && uploadQueue.any { it.status != "UPLOADING" }) {
+                    } else if (activeTab == 1 && uploadQueue.any { it.status != "UPLOADING" && it.status != "PAUSED" }) {
                         TextButton(onClick = onClearCompletedUploads) {
                             Text("Clear Done", color = AppleRed, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
                         }
@@ -310,6 +313,9 @@ fun DownloadQueueBottomSheet(
                             CloudUploadQueueRow(
                                 item = up,
                                 onOpen = { onOpenUpload(up) },
+                                onPause = { onPauseUpload(up.id) },
+                                onResume = { onResumeUpload(up.id) },
+                                onCancel = { onCancelUpload(up.id) },
                                 onRetry = { onRetryUpload(up) },
                                 onRemove = { onRemoveUpload(up.id) }
                             )
@@ -361,15 +367,21 @@ private fun TransfersEmptyState(title: String, subtitle: String) {
 private fun CloudUploadQueueRow(
     item: CloudUploadQueueItem,
     onOpen: () -> Unit,
+    onPause: () -> Unit,
+    onResume: () -> Unit,
+    onCancel: () -> Unit,
     onRetry: () -> Unit,
     onRemove: () -> Unit
 ) {
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
+    val isActiveUpload = item.status == "UPLOADING" || item.status == "PAUSED"
     val statusColor = when (item.status) {
         "UPLOADING" -> AmBlue
+        "PAUSED" -> AmAmber
         "COMPLETED" -> AmGreen
         "SKIPPED" -> AmAmber
+        "CANCELLED" -> AmSecondary
         else -> AppleRed
     }
     val destLabel = item.destination.ifBlank { "Cloud" }
@@ -402,6 +414,8 @@ private fun CloudUploadQueueRow(
                         "COMPLETED" -> Icons.Rounded.CheckCircle
                         "FAILED" -> Icons.Rounded.ErrorOutline
                         "SKIPPED" -> Icons.Rounded.SkipNext
+                        "PAUSED" -> Icons.Rounded.Pause
+                        "CANCELLED" -> Icons.Rounded.Close
                         else -> Icons.Rounded.ArrowUpward
                     },
                     contentDescription = null,
@@ -427,8 +441,10 @@ private fun CloudUploadQueueRow(
                     add(destLabel)
                     when (item.status) {
                         "UPLOADING" -> add("${item.progressPct}%")
+                        "PAUSED" -> add("Paused · ${item.progressPct}%")
                         "COMPLETED" -> add("Done")
                         "SKIPPED" -> add("Already saved")
+                        "CANCELLED" -> add("Cancelled")
                         else -> add("Failed")
                     }
                     if (timeLabel.isNotBlank()) add(timeLabel)
@@ -440,7 +456,7 @@ private fun CloudUploadQueueRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                if (item.message.isNotBlank() && item.status != "UPLOADING") {
+                if (item.message.isNotBlank() && !isActiveUpload) {
                     Text(
                         item.message,
                         color = if (item.status == "FAILED") AppleRed.copy(alpha = 0.90f) else AmSecondary,
@@ -449,7 +465,7 @@ private fun CloudUploadQueueRow(
                         maxLines = if (item.status == "FAILED") 4 else 2,
                         overflow = TextOverflow.Ellipsis
                     )
-                } else if (item.status == "UPLOADING" && item.message.isNotBlank()) {
+                } else if (isActiveUpload && item.message.isNotBlank()) {
                     Text(
                         item.message,
                         color = AmSecondary,
@@ -460,25 +476,89 @@ private fun CloudUploadQueueRow(
                 }
             }
             Spacer(Modifier.width(8.dp))
-            if ((item.status == "FAILED" || item.status == "SKIPPED") && item.retrySongId != null) {
+            if (item.status == "UPLOADING") {
                 Box(
                     modifier = Modifier
                         .size(32.dp)
                         .clip(CircleShape)
                         .background(AmControlFill)
-                        .clickable(onClick = onRetry),
+                        .clickable(onClick = onPause),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        Icons.Rounded.Refresh,
-                        contentDescription = "Retry upload",
-                        tint = AmBlue,
+                        Icons.Rounded.Pause,
+                        contentDescription = "Pause upload",
+                        tint = Color.White,
                         modifier = Modifier.size(17.dp)
                     )
                 }
                 Spacer(Modifier.width(6.dp))
-            }
-            if (item.status != "UPLOADING") {
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .background(Color.White.copy(alpha = 0.06f))
+                        .clickable(onClick = onCancel),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        Icons.Rounded.Close,
+                        contentDescription = "Cancel upload",
+                        tint = AmSecondary,
+                        modifier = Modifier.size(17.dp)
+                    )
+                }
+            } else if (item.status == "PAUSED") {
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .background(AmControlFill)
+                        .clickable(onClick = onResume),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        Icons.Rounded.PlayArrow,
+                        contentDescription = "Resume upload",
+                        tint = AmBlue,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                Spacer(Modifier.width(6.dp))
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .background(Color.White.copy(alpha = 0.06f))
+                        .clickable(onClick = onCancel),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        Icons.Rounded.Close,
+                        contentDescription = "Cancel upload",
+                        tint = AmSecondary,
+                        modifier = Modifier.size(17.dp)
+                    )
+                }
+            } else {
+                if ((item.status == "FAILED" || item.status == "SKIPPED" || item.status == "CANCELLED") && item.retrySongId != null) {
+                    Box(
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .background(AmControlFill)
+                            .clickable(onClick = onRetry),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            Icons.Rounded.Refresh,
+                            contentDescription = "Retry upload",
+                            tint = AmBlue,
+                            modifier = Modifier.size(17.dp)
+                        )
+                    }
+                    Spacer(Modifier.width(6.dp))
+                }
                 Box(
                     modifier = Modifier
                         .size(32.dp)
@@ -496,7 +576,7 @@ private fun CloudUploadQueueRow(
                 }
             }
         }
-        if (item.status == "UPLOADING") {
+        if (isActiveUpload) {
             LinearProgressIndicator(
                 progress = { (item.progressPct / 100f).coerceIn(0f, 1f) },
                 color = statusColor,

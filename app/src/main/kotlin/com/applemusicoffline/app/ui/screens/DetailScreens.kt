@@ -24,10 +24,12 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FileDownload
@@ -36,6 +38,7 @@ import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.OfflinePin
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PushPin
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material3.CircularProgressIndicator
@@ -49,6 +52,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -57,8 +61,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -597,9 +603,24 @@ fun SongCollectionDetailScreen(
     onDelete: (() -> Unit)? = null,
     isDownloadingAll: Boolean = false,
     onDownloadAll: (() -> Unit)? = null,
+    enableSearch: Boolean = false,
     extraHeaderActions: (@Composable RowScope.() -> Unit)? = null
 ) {
     var showMenu by remember { mutableStateOf(false) }
+    var isSearchOpen by rememberSaveable(title) { mutableStateOf(false) }
+    var searchQuery by rememberSaveable(title) { mutableStateOf("") }
+    val filteredSongs = remember(songs, searchQuery, enableSearch) {
+        val q = searchQuery.trim()
+        if (!enableSearch || q.isEmpty()) songs
+        else songs.filter { s ->
+            s.title.contains(q, ignoreCase = true) ||
+                s.artist.contains(q, ignoreCase = true) ||
+                s.albumArtist.contains(q, ignoreCase = true) ||
+                s.album.contains(q, ignoreCase = true) ||
+                s.genre.contains(q, ignoreCase = true) ||
+                (s.year > 0 && s.year.toString().contains(q))
+        }
+    }
 
     Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
         Box(
@@ -625,6 +646,16 @@ fun SongCollectionDetailScreen(
                 ) {
                     CircleIconButton(Icons.AutoMirrored.Rounded.ArrowBack, "Back", onBack)
                     Spacer(Modifier.weight(1f))
+                    if (enableSearch) {
+                        CircleIconButton(
+                            if (isSearchOpen) Icons.Rounded.Close else Icons.Rounded.Search,
+                            if (isSearchOpen) "Close search" else "Search songs"
+                        ) {
+                            isSearchOpen = !isSearchOpen
+                            if (!isSearchOpen) searchQuery = ""
+                        }
+                        Spacer(Modifier.width(8.dp))
+                    }
                     if (onDownloadAll != null && songs.any { it.isCloudStream }) {
                         CircleDownloadAllButton(isDownloadingAll, onDownloadAll)
                         Spacer(Modifier.width(8.dp))
@@ -727,7 +758,61 @@ fun SongCollectionDetailScreen(
                 }
             }
 
-            if (songs.isEmpty()) {
+            if (enableSearch && isSearchOpen) {
+                item {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp)
+                            .padding(bottom = 12.dp)
+                            .height(38.dp)
+                            .clip(RoundedCornerShape(11.dp))
+                            .background(Color(0xFF1C1C1E))
+                            .padding(horizontal = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            Icons.Rounded.Search,
+                            contentDescription = null,
+                            tint = AppleTextSecondary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                            if (searchQuery.isEmpty()) {
+                                Text(
+                                    "Search $title…",
+                                    color = AppleTextSecondary,
+                                    fontSize = 14.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            BasicTextField(
+                                value = searchQuery,
+                                onValueChange = { searchQuery = it },
+                                singleLine = true,
+                                textStyle = TextStyle(color = Color.White, fontSize = 14.sp),
+                                cursorBrush = SolidColor(AppleRed),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                        if (searchQuery.isNotEmpty()) {
+                            Spacer(Modifier.width(6.dp))
+                            Icon(
+                                Icons.Rounded.Close,
+                                contentDescription = "Clear search",
+                                tint = AppleTextSecondary,
+                                modifier = Modifier
+                                    .size(18.dp)
+                                    .clickable { searchQuery = "" }
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (filteredSongs.isEmpty()) {
                 item {
                     Box(
                         modifier = Modifier
@@ -736,7 +821,11 @@ fun SongCollectionDetailScreen(
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = "No songs in this collection yet.\nTap the ⋮ button on any song to add or favourite it.",
+                            text = if (enableSearch && searchQuery.isNotBlank()) {
+                                "No songs matching \"${searchQuery.trim()}\""
+                            } else {
+                                "No songs in this collection yet.\nTap the ⋮ button on any song to add or favourite it."
+                            },
                             color = AppleTextSecondary,
                             textAlign = TextAlign.Center,
                             fontSize = 14.sp
@@ -744,12 +833,12 @@ fun SongCollectionDetailScreen(
                     }
                 }
             } else {
-                itemsIndexed(songs, key = { idx, s -> "${s.id}_$idx" }) { idx, song ->
+                itemsIndexed(filteredSongs, key = { idx, s -> "${s.id}_$idx" }) { idx, song ->
                     SongRowItem(
                         song = song,
                         isCurrentSong = song.id == currentSongId,
                         isPlaying = isPlaying,
-                        onClick = { onPlaySongs(songs, idx, false) },
+                        onClick = { onPlaySongs(filteredSongs, idx, false) },
                         onMoreClick = { onSongMore(song) }
                     )
                 }

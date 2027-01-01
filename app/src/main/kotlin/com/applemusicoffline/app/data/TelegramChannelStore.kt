@@ -1371,14 +1371,40 @@ object TelegramChannelStore {
      *   with a structured AMOCHUNK caption manifest so the app merges them into ONE song,
      *   downloads part 1 + remaining parts in parallel, and rejoins losslessly with zero seek lag!
      */
+    private fun awaitWhilePaused(
+        isPaused: () -> Boolean,
+        isCancelled: () -> Boolean,
+        onPauseStateChanged: (Boolean) -> Unit
+    ): Boolean {
+        if (isCancelled()) return true
+        if (isPaused()) {
+            onPauseStateChanged(true)
+            while (isPaused() && !isCancelled()) {
+                try {
+                    Thread.sleep(200L)
+                } catch (_: InterruptedException) {
+                    return true
+                }
+            }
+            onPauseStateChanged(false)
+        }
+        return isCancelled()
+    }
+
     suspend fun uploadSongToTelegram(
         context: Context,
         song: Song,
         skipReTag: Boolean = false,
         explicitArtUrl: String = "",
         forceReplace: Boolean = false,
+        isPaused: () -> Boolean = { false },
+        isCancelled: () -> Boolean = { false },
+        onPauseStateChanged: (Boolean) -> Unit = {},
         onProgress: (Int) -> Unit = {}
     ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        if (awaitWhilePaused(isPaused, isCancelled, onPauseStateChanged)) {
+            return@withContext false to "Cancelled"
+        }
         val cfg = loadConfig(context)
         val token = cfg.streamBotToken.trim()
         val channelId = cfg.streamChannelId.trim().replace(" ", "")
@@ -1461,6 +1487,9 @@ object TelegramChannelStore {
                 incomingLabel = upgradeCheck.incomingLabel,
                 explicitArtUrl = explicitArtUrl,
                 analyzedMeta = preAnalyzedMeta,
+                isPaused = isPaused,
+                isCancelled = isCancelled,
+                onPauseStateChanged = onPauseStateChanged,
                 onProgress = onProgress
             )
         }
@@ -1512,11 +1541,16 @@ object TelegramChannelStore {
             var lastErr = "Telegram upload failed"
             var successBody: String? = null
             var sendThumb = thumbJpeg != null && thumbJpeg.isNotEmpty()
-            for (attempt in 1..3) {
+            var attempt = 1
+            while (attempt <= 3) {
+                if (awaitWhilePaused(isPaused, isCancelled, onPauseStateChanged)) {
+                    return@withContext false to "Cancelled"
+                }
                 val activeThumb = if (sendThumb) thumbJpeg else null
                 val totalContentLen = headerBytes.size.toLong() +
                     (if (activeThumb != null) thumbHeader.size + activeThumb.size + thumbFooter.size else 0) +
                     audioHeader.size + actualSize + footerBytes.size
+                var pausedDuringWrite = false
                 val res = runCatching {
                     val url = "https://api.telegram.org/bot$token/sendAudio"
                     val conn = (URL(url).openConnection() as HttpURLConnection).apply {
@@ -1542,6 +1576,15 @@ object TelegramChannelStore {
                             var sent = 0L
                             var lastPct = -1
                             while (true) {
+                                if (isCancelled()) {
+                                    conn.disconnect()
+                                    return@runCatching Triple(-2, "", "Cancelled")
+                                }
+                                if (isPaused()) {
+                                    pausedDuringWrite = true
+                                    conn.disconnect()
+                                    return@runCatching Triple(-3, "", "Paused")
+                                }
                                 val n = inp.read(buf)
                                 if (n <= 0) break
                                 out.write(buf, 0, n)
@@ -1561,9 +1604,22 @@ object TelegramChannelStore {
                         ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
                     conn.disconnect()
                     Triple(code, body, null as String?)
-                }.getOrElse { ex -> Triple(-1, "", ex.message ?: "Connection reset") }
+                }.getOrElse { ex ->
+                    if (pausedDuringWrite) Triple(-3, "", "Paused")
+                    else if (isCancelled()) Triple(-2, "", "Cancelled")
+                    else Triple(-1, "", ex.message ?: "Connection reset")
+                }
 
                 val (code, body, ioErr) = res
+                if (code == -2 || isCancelled()) {
+                    return@withContext false to "Cancelled"
+                }
+                if (code == -3 || pausedDuringWrite) {
+                    if (awaitWhilePaused(isPaused, isCancelled, onPauseStateChanged)) {
+                        return@withContext false to "Cancelled"
+                    }
+                    continue
+                }
                 if (code in 200..299) {
                     successBody = body
                     break
@@ -1583,7 +1639,15 @@ object TelegramChannelStore {
                 }
                 if (!retryable || attempt == 3) break
                 val waitMs = if (code == 429) parseTelegramRetryAfterMs(body, attempt) else (1500L * attempt)
-                Thread.sleep(waitMs)
+                var slept = 0L
+                while (slept < waitMs) {
+                    if (awaitWhilePaused(isPaused, isCancelled, onPauseStateChanged)) {
+                        return@withContext false to "Cancelled"
+                    }
+                    Thread.sleep(200L)
+                    slept += 200L
+                }
+                attempt++
             }
             if (successBody == null) {
                 return@withContext false to lastErr
@@ -1732,6 +1796,9 @@ object TelegramChannelStore {
         incomingLabel: String = "",
         explicitArtUrl: String = "",
         analyzedMeta: AnalyzedSongMetadata? = null,
+        isPaused: () -> Boolean = { false },
+        isCancelled: () -> Boolean = { false },
+        onPauseStateChanged: (Boolean) -> Unit = {},
         onProgress: (Int) -> Unit
     ): Pair<Boolean, String> {
         val totalParts = estimateChunkCount(uploadSize)
@@ -1748,6 +1815,10 @@ object TelegramChannelStore {
             AudioTagEmbedder.openStreamForUpload(context, song, taggedFile)?.use { inp ->
                 val ioBuf = ByteArray(64 * 1024)
                 for (partIdx in 0 until totalParts) {
+                    if (awaitWhilePaused(isPaused, isCancelled, onPauseStateChanged)) {
+                        runCatching { partTmp.delete() }
+                        return false to "Cancelled"
+                    }
                     val partNum = partIdx + 1
                     val partLength = minOf(CHUNK_SIZE_BYTES, uploadSize - partIdx * CHUNK_SIZE_BYTES)
                     if (partLength <= 0L) break
@@ -1791,11 +1862,17 @@ object TelegramChannelStore {
                     var successBody: String? = null
                     var lastErr = "Part $partNum/$totalParts failed"
                     var sendThumb = partNum == 1 && thumbJpeg != null && thumbJpeg.isNotEmpty()
-                    for (attempt in 1..3) {
+                    var attempt = 1
+                    while (attempt <= 3) {
+                        if (awaitWhilePaused(isPaused, isCancelled, onPauseStateChanged)) {
+                            runCatching { partTmp.delete() }
+                            return false to "Cancelled"
+                        }
                         val activeThumb = if (sendThumb) thumbJpeg else null
                         val totalContentLen = headerBytes.size.toLong() +
                             (if (activeThumb != null) thumbHeader.size + activeThumb.size + thumbFooter.size else 0) +
                             docHeader.size + writtenToTmp + footerBytes.size
+                        var pausedDuringWrite = false
                         val res = runCatching {
                             val url = "https://api.telegram.org/bot$token/sendDocument"
                             val conn = (URL(url).openConnection() as HttpURLConnection).apply {
@@ -1823,6 +1900,15 @@ object TelegramChannelStore {
                                     var partSent = 0L
                                     var lastPct = -1
                                     while (true) {
+                                        if (isCancelled()) {
+                                            conn.disconnect()
+                                            return@runCatching Triple(-2, "", "Cancelled")
+                                        }
+                                        if (isPaused()) {
+                                            pausedDuringWrite = true
+                                            conn.disconnect()
+                                            return@runCatching Triple(-3, "", "Paused")
+                                        }
                                         val n = pin.read(wBuf)
                                         if (n <= 0) break
                                         out.write(wBuf, 0, n)
@@ -1843,9 +1929,24 @@ object TelegramChannelStore {
                                 ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
                             conn.disconnect()
                             Triple(code, body, null as String?)
-                        }.getOrElse { ex -> Triple(-1, "", ex.message ?: "Connection reset") }
+                        }.getOrElse { ex ->
+                            if (pausedDuringWrite) Triple(-3, "", "Paused")
+                            else if (isCancelled()) Triple(-2, "", "Cancelled")
+                            else Triple(-1, "", ex.message ?: "Connection reset")
+                        }
 
                         val (code, body, ioErr) = res
+                        if (code == -2 || isCancelled()) {
+                            runCatching { partTmp.delete() }
+                            return false to "Cancelled"
+                        }
+                        if (code == -3 || pausedDuringWrite) {
+                            if (awaitWhilePaused(isPaused, isCancelled, onPauseStateChanged)) {
+                                runCatching { partTmp.delete() }
+                                return false to "Cancelled"
+                            }
+                            continue
+                        }
                         if (code in 200..299) {
                             successBody = body
                             break
@@ -1865,7 +1966,16 @@ object TelegramChannelStore {
                         }
                         if (!retryable || attempt == 3) break
                         val waitMs = if (code == 429) parseTelegramRetryAfterMs(body, attempt) else (1500L * attempt)
-                        Thread.sleep(waitMs)
+                        var slept = 0L
+                        while (slept < waitMs) {
+                            if (awaitWhilePaused(isPaused, isCancelled, onPauseStateChanged)) {
+                                runCatching { partTmp.delete() }
+                                return false to "Cancelled"
+                            }
+                            Thread.sleep(200L)
+                            slept += 200L
+                        }
+                        attempt++
                     }
 
                     if (successBody == null) {

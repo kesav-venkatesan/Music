@@ -1106,16 +1106,187 @@ object OneDriveStore {
 
     fun isSongPresent(context: Context, song: Song): Boolean = findCachedMatches(context, song).isNotEmpty()
 
+    private fun streamCacheDir(context: Context): File =
+        File(context.cacheDir, "od_stream_cache").apply { mkdirs() }
+
+    private fun trimStreamCacheIfNeeded(dir: File, maxBytes: Long = 120L * 1024L * 1024L) {
+        runCatching {
+            val files = dir.listFiles()?.filter { it.isFile && !it.name.endsWith(".part") } ?: return
+            var total = files.sumOf { it.length() }
+            if (total <= maxBytes) return
+            files.sortedBy { it.lastModified() }.forEach { f ->
+                if (total <= maxBytes) return@forEach
+                val sz = f.length()
+                if (f.delete()) total -= sz
+            }
+        }
+    }
+
+    private fun awaitWhilePaused(
+        isPaused: () -> Boolean,
+        isCancelled: () -> Boolean,
+        onPauseStateChanged: (Boolean) -> Unit
+    ): Boolean {
+        if (isCancelled()) return true
+        if (isPaused()) {
+            onPauseStateChanged(true)
+            while (isPaused() && !isCancelled()) {
+                try {
+                    Thread.sleep(200L)
+                } catch (_: InterruptedException) {
+                    return true
+                }
+            }
+            onPauseStateChanged(false)
+        }
+        return isCancelled()
+    }
+
+    /**
+     * Fetches a OneDrive track strictly into private app temp cache (`cacheDir/od_stream_cache/`)
+     * for direct OneDrive -> Telegram forwarding. NEVER writes to MediaStore / device Music!
+     */
+    suspend fun fetchStreamToTempCache(
+        context: Context,
+        song: Song,
+        isPaused: () -> Boolean = { false },
+        isCancelled: () -> Boolean = { false },
+        onPauseStateChanged: (Boolean) -> Unit = {},
+        onProgress: (Int) -> Unit = {}
+    ): Pair<File?, String?> = withContext(Dispatchers.IO) {
+        val itemId = song.oneDriveItemId ?: return@withContext null to "Missing OneDrive item ID"
+        val dir = streamCacheDir(context)
+        val safeName = (song.oneDriveFileName ?: song.displayName.ifBlank { "${song.title}.mp3" })
+            .replace(Regex("""[\\/:*?"<>|]"""), "_")
+        val ext = safeName.substringAfterLast('.', "mp3").lowercase()
+            .takeIf { it in setOf("mp3", "m4a", "aac", "flac", "wav", "ogg", "opus", "mp4", "alac") }
+            ?: "mp3"
+        val key = "${song.id}_${itemId.takeLast(12)}".replace(Regex("""[^a-zA-Z0-9_-]"""), "_")
+        val finalFile = File(dir, "$key.$ext")
+        val tempFile = File(dir, "$key.$ext.part")
+
+        if (finalFile.exists() && finalFile.length() > 1024L &&
+            (song.sizeBytes <= 0L || finalFile.length() >= song.sizeBytes - 1024L)
+        ) {
+            finalFile.setLastModified(System.currentTimeMillis())
+            onProgress(100)
+            return@withContext finalFile to null
+        }
+
+        if (awaitWhilePaused(isPaused, isCancelled, onPauseStateChanged)) {
+            return@withContext null to "Cancelled"
+        }
+        val (dlUrl, err) = resolveFreshDownloadUrlWithError(context, itemId, song.oneDriveAccountId, forceRefresh = true)
+        if (dlUrl == null) return@withContext null to (err ?: "Could not get OneDrive stream link")
+
+        var lastErr: String? = null
+        var attempt = 1
+        while (attempt <= 3) {
+            if (awaitWhilePaused(isPaused, isCancelled, onPauseStateChanged)) {
+                runCatching { tempFile.delete() }
+                return@withContext null to "Cancelled"
+            }
+            var pausedDuringRead = false
+            val ok = runCatching {
+                val conn = (URL(dlUrl).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 15_000
+                    readTimeout = 90_000
+                    instanceFollowRedirects = true
+                }
+                val code = conn.responseCode
+                if (code !in 200..299) {
+                    lastErr = "OneDrive stream HTTP $code"
+                    conn.disconnect()
+                    return@runCatching false
+                }
+                val totalLen = conn.contentLengthLong.takeIf { it > 0L } ?: song.sizeBytes
+                conn.inputStream.use { inp ->
+                    tempFile.outputStream().use { out ->
+                        val buf = ByteArray(32 * 1024)
+                        var got = 0L
+                        var lastPct = -1
+                        while (true) {
+                            if (isCancelled()) {
+                                conn.disconnect()
+                                return@runCatching false
+                            }
+                            if (isPaused()) {
+                                pausedDuringRead = true
+                                conn.disconnect()
+                                return@runCatching false
+                            }
+                            val n = inp.read(buf)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                            got += n
+                            if (totalLen > 0L) {
+                                val pct = ((got * 100L) / totalLen).toInt().coerceIn(0, 99)
+                                if (pct != lastPct) {
+                                    lastPct = pct
+                                    onProgress(pct)
+                                }
+                            }
+                        }
+                    }
+                }
+                conn.disconnect()
+                tempFile.exists() && tempFile.length() > 1024L
+            }.getOrElse { ex ->
+                if (!pausedDuringRead && !isCancelled()) {
+                    lastErr = diagnoseNetworkError(context, "OneDrive", ex)
+                }
+                false
+            }
+            if (isCancelled()) {
+                runCatching { tempFile.delete() }
+                return@withContext null to "Cancelled"
+            }
+            if (pausedDuringRead) {
+                runCatching { tempFile.delete() }
+                if (awaitWhilePaused(isPaused, isCancelled, onPauseStateChanged)) {
+                    return@withContext null to "Cancelled"
+                }
+                continue
+            }
+            if (ok) {
+                if (finalFile.exists()) finalFile.delete()
+                tempFile.renameTo(finalFile)
+                trimStreamCacheIfNeeded(dir)
+                onProgress(100)
+                return@withContext finalFile to null
+            }
+            runCatching { tempFile.delete() }
+            if (attempt < 3) {
+                var slept = 0L
+                while (slept < 1200L * attempt) {
+                    if (awaitWhilePaused(isPaused, isCancelled, onPauseStateChanged)) {
+                        return@withContext null to "Cancelled"
+                    }
+                    Thread.sleep(200L)
+                    slept += 200L
+                }
+            }
+            attempt++
+        }
+        null to (lastErr ?: "Could not fetch OneDrive audio")
+    }
+
     suspend fun uploadSongToOneDrive(
         context: Context,
         song: Song,
         accountId: String? = null,
         overrideSourceFile: File? = null,
+        isPaused: () -> Boolean = { false },
+        isCancelled: () -> Boolean = { false },
+        onPauseStateChanged: (Boolean) -> Unit = {},
         onProgress: (Int) -> Unit = {}
     ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
         val acc = getAccount(context, accountId)
             ?: return@withContext false to "Sign in to OneDrive in Settings first."
         if (!acc.isSignedIn) return@withContext false to "Sign in to ${acc.label} first."
+        if (awaitWhilePaused(isPaused, isCancelled, onPauseStateChanged)) {
+            return@withContext false to "Cancelled"
+        }
         val livePresence = isSongPresentByNameLive(context, song, acc.accountId)
         if (livePresence.exists) {
             return@withContext false to "This song is already present in ${livePresence.accountLabel ?: acc.label}."
@@ -1188,6 +1359,9 @@ object OneDriveStore {
                     val buffer = ByteArray(CHUNK_SIZE_BYTES)
                     var offset = 0L
                     while (offset < localSize) {
+                        if (awaitWhilePaused(isPaused, isCancelled, onPauseStateChanged)) {
+                            return@withContext false to "Cancelled"
+                        }
                         val toRead = minOf(CHUNK_SIZE_BYTES.toLong(), localSize - offset).toInt()
                         var filled = 0
                         while (filled < toRead) {
@@ -1197,20 +1371,79 @@ object OneDriveStore {
                         }
                         if (filled <= 0) break
                         val endByte = offset + filled - 1
-                        val cConn = (URL(uploadUrl).openConnection() as HttpURLConnection).apply {
-                            requestMethod = "PUT"; doOutput = true; connectTimeout = 15_000; readTimeout = 60_000
-                            setRequestProperty("Content-Length", filled.toString())
-                            setRequestProperty("Content-Range", "bytes $offset-$endByte/$localSize")
-                            setRequestProperty("Content-Type", "application/octet-stream")
+                        var chunkSucceeded = false
+                        var lastChunkErr = "Chunk upload failed"
+                        var chunkAttempt = 1
+                        while (chunkAttempt <= 3 && !chunkSucceeded) {
+                            if (awaitWhilePaused(isPaused, isCancelled, onPauseStateChanged)) {
+                                return@withContext false to "Cancelled"
+                            }
+                            var pausedDuringWrite = false
+                            val (cCode, cResp) = runCatching {
+                                val cConn = (URL(uploadUrl).openConnection() as HttpURLConnection).apply {
+                                    requestMethod = "PUT"; doOutput = true; connectTimeout = 15_000; readTimeout = 60_000
+                                    setRequestProperty("Content-Length", filled.toString())
+                                    setRequestProperty("Content-Range", "bytes $offset-$endByte/$localSize")
+                                    setRequestProperty("Content-Type", "application/octet-stream")
+                                }
+                                cConn.outputStream.use { out ->
+                                    var w = 0
+                                    while (w < filled) {
+                                        if (isCancelled()) {
+                                            cConn.disconnect()
+                                            return@runCatching -2 to "Cancelled"
+                                        }
+                                        if (isPaused()) {
+                                            pausedDuringWrite = true
+                                            cConn.disconnect()
+                                            return@runCatching -3 to "Paused"
+                                        }
+                                        val step = minOf(32 * 1024, filled - w)
+                                        out.write(buffer, w, step)
+                                        w += step
+                                        val pct = (((offset + w) * 100L) / localSize).toInt().coerceIn(0, 99)
+                                        onProgress(pct)
+                                    }
+                                }
+                                val code = cConn.responseCode
+                                val resp = (if (code in 200..299) cConn.inputStream else cConn.errorStream)?.bufferedReader()?.use { it.readText() }.orEmpty()
+                                cConn.disconnect()
+                                code to resp
+                            }.getOrElse { ex ->
+                                if (pausedDuringWrite) -3 to "Paused"
+                                else if (isCancelled()) -2 to "Cancelled"
+                                else -1 to diagnoseNetworkError(context, "OneDrive", ex)
+                            }
+                            when {
+                                cCode == -2 || isCancelled() -> return@withContext false to "Cancelled"
+                                cCode == -3 || pausedDuringWrite -> {
+                                    if (awaitWhilePaused(isPaused, isCancelled, onPauseStateChanged)) {
+                                        return@withContext false to "Cancelled"
+                                    }
+                                    continue
+                                }
+                                cCode in 200..299 -> {
+                                    chunkSucceeded = true
+                                    offset += filled
+                                    if (offset >= localSize) finalChunkBody = cResp
+                                    onProgress(((offset * 100L) / localSize).toInt().coerceIn(0, 99))
+                                }
+                                cCode == -1 || cCode == 429 || cCode in 500..599 -> {
+                                    lastChunkErr = if (cCode > 0) "Chunk upload failed (HTTP $cCode): ${cResp.take(100)}" else cResp
+                                    if (chunkAttempt >= 3) return@withContext false to lastChunkErr
+                                    var slept = 0L
+                                    while (slept < 1500L * chunkAttempt) {
+                                        if (awaitWhilePaused(isPaused, isCancelled, onPauseStateChanged)) {
+                                            return@withContext false to "Cancelled"
+                                        }
+                                        Thread.sleep(200L)
+                                        slept += 200L
+                                    }
+                                    chunkAttempt++
+                                }
+                                else -> return@withContext false to "Chunk upload failed (HTTP $cCode): ${cResp.take(100)}"
+                            }
                         }
-                        cConn.outputStream.use { it.write(buffer, 0, filled) }
-                        val cCode = cConn.responseCode
-                        val cResp = (if (cCode in 200..299) cConn.inputStream else cConn.errorStream)?.bufferedReader()?.use { it.readText() }.orEmpty()
-                        cConn.disconnect()
-                        if (cCode !in 200..299) return@withContext false to "Chunk upload failed (HTTP $cCode): ${cResp.take(100)}"
-                        offset += filled
-                        if (offset >= localSize) finalChunkBody = cResp
-                        onProgress(((offset * 100L) / localSize).toInt().coerceIn(0, 99))
                     }
                 } ?: return@withContext false to "Could not open local audio file."
 

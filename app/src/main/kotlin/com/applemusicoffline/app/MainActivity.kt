@@ -52,20 +52,31 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.ArrowDownward
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.LocalFireDepartment
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.rememberModalBottomSheetState
 import com.applemusicoffline.app.ui.components.SongRowItem
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -761,6 +772,8 @@ private fun AppleMusicOfflineApp(vm: MusicViewModel) {
                     }
                 }
                 val cloudList = songs.filter { it.isCloudStream && it.cloudProvider != "onedrive" }
+                val signedInOd = ui.oneDriveAccounts.filter { it.isSignedIn }
+                var showTgDownloadChooser by remember { mutableStateOf(false) }
                 SongCollectionDetailScreen(
                     title = "Telegram Stream",
                     subtitle = buildString {
@@ -778,57 +791,10 @@ private fun AppleMusicOfflineApp(vm: MusicViewModel) {
                     onBack = { vm.navigateBack() },
                     onPlaySongs = { list, idx, sh -> vm.playback.playFromList(list, idx, sh) },
                     onSongMore = vm::openSongActions,
-                    isDownloadingAll = ui.isBatchDownloadingToLocal,
-                    onDownloadAll = { vm.downloadSongsBatchToLocal(cloudList, "Telegram Stream") },
+                    enableSearch = true,
+                    isDownloadingAll = ui.isBatchDownloadingToLocal || ui.isBatchTransferringToOneDrive,
+                    onDownloadAll = { showTgDownloadChooser = true },
                     extraHeaderActions = {
-                        val signedInOd = ui.oneDriveAccounts.filter { it.isSignedIn }
-                        if (ui.cloudWriteAllowed && signedInOd.isNotEmpty() && cloudList.isNotEmpty()) {
-                            var showOdMenu by remember { mutableStateOf(false) }
-                            Box {
-                                IconButton(
-                                    onClick = {
-                                        if (signedInOd.size > 1) showOdMenu = true
-                                        else vm.transferAllTelegramSongsToOneDrive(cloudList, signedInOd.first().accountId)
-                                    },
-                                    enabled = !ui.isBatchTransferringToOneDrive
-                                ) {
-                                    if (ui.isBatchTransferringToOneDrive) {
-                                        CircularProgressIndicator(
-                                            color = Color(0xFF0A84FF),
-                                            strokeWidth = 2.dp,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    } else {
-                                        Icon(
-                                            Icons.Rounded.CloudUpload,
-                                            contentDescription = "Save all missing Telegram songs to OneDrive",
-                                            tint = Color(0xFF0A84FF)
-                                        )
-                                    }
-                                }
-                                DropdownMenu(
-                                    expanded = showOdMenu,
-                                    onDismissRequest = { showOdMenu = false },
-                                    containerColor = AppleCard
-                                ) {
-                                    signedInOd.forEach { acc ->
-                                        DropdownMenuItem(
-                                            text = {
-                                                Text(
-                                                    "Save missing to ${acc.label.ifBlank { acc.userDisplayName.ifBlank { "OneDrive" } }}",
-                                                    color = Color.White,
-                                                    fontSize = 14.sp
-                                                )
-                                            },
-                                            onClick = {
-                                                showOdMenu = false
-                                                vm.transferAllTelegramSongsToOneDrive(cloudList, acc.accountId)
-                                            }
-                                        )
-                                    }
-                                }
-                            }
-                        }
                         if (ui.firebaseConfig.isConfigured) {
                             IconButton(
                                 onClick = { vm.syncFirebaseCatalog(silent = false) },
@@ -872,9 +838,54 @@ private fun AppleMusicOfflineApp(vm: MusicViewModel) {
                         }
                     }
                 )
+                if (showTgDownloadChooser) {
+                    StreamDownloadChoiceSheet(
+                        title = "Telegram Stream",
+                        subtitle = "Checks what already exists first to save mobile data.",
+                        options = buildList {
+                            add(
+                                StreamTransferOption(
+                                    title = "Download Locally",
+                                    subtitle = "Saves only songs not already on this device",
+                                    icon = Icons.Rounded.ArrowDownward,
+                                    tint = Color.White,
+                                    onClick = { vm.downloadSongsBatchToLocal(cloudList, "Telegram Stream") }
+                                )
+                            )
+                            if (ui.cloudWriteAllowed && signedInOd.isNotEmpty()) {
+                                signedInOd.forEach { acc ->
+                                    val label = acc.label.ifBlank { acc.userDisplayName.ifBlank { "OneDrive" } }
+                                    add(
+                                        StreamTransferOption(
+                                            title = "Transfer to $label",
+                                            subtitle = "Checks $label by name first, skips existing, verifies after",
+                                            icon = Icons.Rounded.CloudUpload,
+                                            tint = Color(0xFF0A84FF),
+                                            onClick = { vm.transferAllTelegramSongsToOneDrive(cloudList, acc.accountId) }
+                                        )
+                                    )
+                                }
+                            } else {
+                                add(
+                                    StreamTransferOption(
+                                        title = "Transfer to OneDrive",
+                                        subtitle = if (ui.cloudWriteAllowed) "Sign in to OneDrive in Settings to enable" else "Read-only mode — transfer disabled",
+                                        icon = Icons.Rounded.CloudUpload,
+                                        tint = AppleTextSecondary,
+                                        enabled = ui.cloudWriteAllowed,
+                                        onClick = { if (ui.cloudWriteAllowed) vm.openSettingsScreen() }
+                                    )
+                                )
+                            }
+                        },
+                        onDismiss = { showTgDownloadChooser = false }
+                    )
+                }
             }
             AppDestination.OneDriveStreamDetail -> {
                 val odList = songs.filter { it.isCloudStream && it.cloudProvider == "onedrive" }
+                var showOdDownloadChooser by remember { mutableStateOf(false) }
+                val hasTgConfig = ui.telegramChannelConfig.hasStreamConfig
                 SongCollectionDetailScreen(
                     title = "OneDrive Stream",
                     subtitle = "${odList.size} stream-only ${if (odList.size == 1) "song" else "songs"} · 100 MB+ FLAC ready",
@@ -888,9 +899,41 @@ private fun AppleMusicOfflineApp(vm: MusicViewModel) {
                     onBack = { vm.navigateBack() },
                     onPlaySongs = { list, idx, sh -> vm.playback.playFromList(list, idx, sh) },
                     onSongMore = vm::openSongActions,
-                    isDownloadingAll = ui.isBatchDownloadingToLocal,
-                    onDownloadAll = { vm.downloadSongsBatchToLocal(odList, "OneDrive Stream") }
+                    enableSearch = true,
+                    isDownloadingAll = ui.isBatchDownloadingToLocal || ui.isBatchTransferringToTelegram,
+                    onDownloadAll = { showOdDownloadChooser = true }
                 )
+                if (showOdDownloadChooser) {
+                    StreamDownloadChoiceSheet(
+                        title = "OneDrive Stream",
+                        subtitle = "Checks what already exists first to save mobile data.",
+                        options = listOf(
+                            StreamTransferOption(
+                                title = "Download Locally",
+                                subtitle = "Saves only songs not already on this device",
+                                icon = Icons.Rounded.ArrowDownward,
+                                tint = Color.White,
+                                onClick = { vm.downloadSongsBatchToLocal(odList, "OneDrive Stream") }
+                            ),
+                            StreamTransferOption(
+                                title = "Transfer to Telegram",
+                                subtitle = when {
+                                    !ui.cloudWriteAllowed -> "Read-only mode — transfer disabled"
+                                    !hasTgConfig -> "Configure Telegram Bot & Channel in Settings"
+                                    else -> "Checks Telegram by name first, skips existing, verifies after"
+                                },
+                                icon = Icons.Rounded.CloudUpload,
+                                tint = if (ui.cloudWriteAllowed && hasTgConfig) Color(0xFF38A7E5) else AppleTextSecondary,
+                                enabled = ui.cloudWriteAllowed,
+                                onClick = {
+                                    if (hasTgConfig) vm.transferAllOneDriveSongsToTelegram(odList)
+                                    else vm.openSettingsScreen()
+                                }
+                            )
+                        ),
+                        onDismiss = { showOdDownloadChooser = false }
+                    )
+                }
             }
             AppDestination.DownloadedDetail -> {
                 val localList = songs.filter { !it.isCloudStream }
@@ -920,13 +963,16 @@ private fun AppleMusicOfflineApp(vm: MusicViewModel) {
                 }
                 val tgList = songs.filter { it.isCloudStream && it.cloudProvider != "onedrive" }
                 val odList = songs.filter { it.isCloudStream && it.cloudProvider == "onedrive" }
+                val signedInOd = ui.oneDriveAccounts.filter { it.isSignedIn }
+                val hasTgConfig = ui.telegramChannelConfig.hasStreamConfig
+                var hubChooserFilter by remember { mutableStateOf<String?>(null) }
                 StreamsHubScreen(
                     telegramSongs = tgList,
                     oneDriveSongs = odList,
                     isSyncingTelegram = ui.isSyncingTelegram,
                     hasFirebaseConfig = ui.firebaseConfig.isConfigured,
                     isSyncingFirebase = ui.isSyncingFirebase,
-                    isDownloadingAll = ui.isBatchDownloadingToLocal,
+                    isDownloadingAll = ui.isBatchDownloadingToLocal || ui.isBatchTransferringToOneDrive || ui.isBatchTransferringToTelegram,
                     currentSongId = playbackState.currentSong?.id,
                     isPlaying = playbackState.isPlaying,
                     bottomPadding = bottomContentPadding,
@@ -936,11 +982,85 @@ private fun AppleMusicOfflineApp(vm: MusicViewModel) {
                         if (ui.telegramChannelConfig.hasStreamConfig) vm.syncTelegramChannel(silent = false)
                         else vm.openSettingsScreen()
                     },
-                    onDownloadAll = { list, label -> vm.downloadSongsBatchToLocal(list, label) },
+                    onOpenDownloadChooser = { activeFilter -> hubChooserFilter = activeFilter },
                     onOpenSettings = vm::openSettingsScreen,
                     onPlaySongs = { list, idx -> vm.playback.playFromList(list, idx, false) },
                     onSongMore = vm::openSongActions
                 )
+                hubChooserFilter?.let { activeFilter ->
+                    val targetList = when (activeFilter) {
+                        "ONEDRIVE" -> odList
+                        "TELEGRAM" -> tgList
+                        else -> odList + tgList
+                    }
+                    val sheetTitle = when (activeFilter) {
+                        "ONEDRIVE" -> "OneDrive Stream"
+                        "TELEGRAM" -> "Telegram Stream"
+                        else -> "All Streams"
+                    }
+                    StreamDownloadChoiceSheet(
+                        title = sheetTitle,
+                        subtitle = "Checks what already exists first to save mobile data.",
+                        options = buildList {
+                            add(
+                                StreamTransferOption(
+                                    title = "Download Locally",
+                                    subtitle = "Saves only songs not already on this device",
+                                    icon = Icons.Rounded.ArrowDownward,
+                                    tint = Color.White,
+                                    onClick = { vm.downloadSongsBatchToLocal(targetList, sheetTitle) }
+                                )
+                            )
+                            if (activeFilter != "TELEGRAM" && odList.isNotEmpty()) {
+                                add(
+                                    StreamTransferOption(
+                                        title = "Transfer OneDrive → Telegram",
+                                        subtitle = when {
+                                            !ui.cloudWriteAllowed -> "Read-only mode — transfer disabled"
+                                            !hasTgConfig -> "Configure Telegram Bot & Channel in Settings"
+                                            else -> "Checks Telegram by name first, skips existing, verifies after"
+                                        },
+                                        icon = Icons.Rounded.CloudUpload,
+                                        tint = if (ui.cloudWriteAllowed && hasTgConfig) Color(0xFF38A7E5) else AppleTextSecondary,
+                                        enabled = ui.cloudWriteAllowed,
+                                        onClick = {
+                                            if (hasTgConfig) vm.transferAllOneDriveSongsToTelegram(odList)
+                                            else vm.openSettingsScreen()
+                                        }
+                                    )
+                                )
+                            }
+                            if (activeFilter != "ONEDRIVE" && tgList.isNotEmpty()) {
+                                if (ui.cloudWriteAllowed && signedInOd.isNotEmpty()) {
+                                    signedInOd.forEach { acc ->
+                                        val label = acc.label.ifBlank { acc.userDisplayName.ifBlank { "OneDrive" } }
+                                        add(
+                                            StreamTransferOption(
+                                                title = "Transfer Telegram → $label",
+                                                subtitle = "Checks $label by name first, skips existing, verifies after",
+                                                icon = Icons.Rounded.CloudUpload,
+                                                tint = Color(0xFF0A84FF),
+                                                onClick = { vm.transferAllTelegramSongsToOneDrive(tgList, acc.accountId) }
+                                            )
+                                        )
+                                    }
+                                } else {
+                                    add(
+                                        StreamTransferOption(
+                                            title = "Transfer Telegram → OneDrive",
+                                            subtitle = if (ui.cloudWriteAllowed) "Sign in to OneDrive in Settings to enable" else "Read-only mode — transfer disabled",
+                                            icon = Icons.Rounded.CloudUpload,
+                                            tint = AppleTextSecondary,
+                                            enabled = ui.cloudWriteAllowed,
+                                            onClick = { if (ui.cloudWriteAllowed) vm.openSettingsScreen() }
+                                        )
+                                    )
+                                }
+                            }
+                        },
+                        onDismiss = { hubChooserFilter = null }
+                    )
+                }
             }
             AppDestination.DuplicateSongsDetail -> {
                 DuplicateSongsScreen(
@@ -1407,7 +1527,7 @@ private fun AppleMusicOfflineApp(vm: MusicViewModel) {
         com.applemusicoffline.app.ui.components.DownloadQueueBottomSheet(
             snapshot = downloadQueueSnapshot,
             uploadQueue = ui.cloudUploadQueue,
-            initialTab = if (ui.cloudUploadQueue.any { it.status == "UPLOADING" || it.status == "FAILED" } &&
+            initialTab = if (ui.cloudUploadQueue.any { it.status == "UPLOADING" || it.status == "PAUSED" || it.status == "FAILED" } &&
                 downloadQueueSnapshot.items.none { it.status == "DOWNLOADING" || it.status == "WAITING" }
             ) 1 else 0,
             onPause = vm::pauseQueuedDownload,
@@ -1418,6 +1538,9 @@ private fun AppleMusicOfflineApp(vm: MusicViewModel) {
             onPlayCompleted = vm::playCompletedQueuedDownload,
             onClearCompleted = vm::clearCompletedDownloads,
             onOpenUpload = vm::openUploadQueueSong,
+            onPauseUpload = vm::pauseCloudUpload,
+            onResumeUpload = vm::resumeCloudUpload,
+            onCancelUpload = vm::cancelCloudUpload,
             onRetryUpload = vm::retryCloudUpload,
             onRemoveUpload = vm::removeCloudUploadItem,
             onClearCompletedUploads = vm::clearCompletedCloudUploads,
@@ -1826,6 +1949,124 @@ private fun AppleMusicOfflineApp(vm: MusicViewModel) {
     }
 }
 
+private data class StreamTransferOption(
+    val title: String,
+    val subtitle: String,
+    val icon: androidx.compose.ui.graphics.vector.ImageVector,
+    val tint: Color,
+    val enabled: Boolean = true,
+    val onClick: () -> Unit
+)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun StreamDownloadChoiceSheet(
+    title: String,
+    subtitle: String,
+    options: List<StreamTransferOption>,
+    onDismiss: () -> Unit
+) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = Color.Transparent,
+        scrimColor = Color.Black.copy(alpha = 0.76f),
+        shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+        dragHandle = null
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
+                .background(
+                    Brush.verticalGradient(
+                        0.0f to Color(0xFF1A1A1D),
+                        0.3f to Color(0xFF111113),
+                        1.0f to Color(0xFF0B0B0D)
+                    )
+                )
+                .navigationBarsPadding()
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(top = 8.dp, bottom = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    Box(
+                        modifier = Modifier
+                            .width(36.dp)
+                            .height(4.5.dp)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.28f))
+                    )
+                }
+                Text(
+                    title,
+                    color = Color.White,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = (-0.3).sp
+                )
+                Text(subtitle, color = Color(0xFF8E8E93), fontSize = 12.5.sp)
+            }
+            HorizontalDivider(thickness = 0.5.dp, color = Color(0xFF2C2C2E))
+            options.forEachIndexed { idx, opt ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(enabled = opt.enabled) {
+                            onDismiss()
+                            opt.onClick()
+                        }
+                        .padding(horizontal = 20.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(CircleShape)
+                            .background(opt.tint.copy(alpha = 0.16f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            opt.icon,
+                            contentDescription = null,
+                            tint = opt.tint,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    Spacer(Modifier.width(14.dp))
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            opt.title,
+                            color = if (opt.enabled) Color.White else Color(0xFF8E8E93),
+                            fontSize = 15.5.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            opt.subtitle,
+                            color = Color(0xFF8E8E93),
+                            fontSize = 12.sp,
+                            lineHeight = 16.sp
+                        )
+                    }
+                }
+                if (idx < options.lastIndex) {
+                    HorizontalDivider(
+                        thickness = 0.5.dp,
+                        color = Color(0xFF2C2C2E),
+                        modifier = Modifier.padding(start = 72.dp, end = 20.dp)
+                    )
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+        }
+    }
+}
+
 @Composable
 private fun StreamsHubScreen(
     telegramSongs: List<Song>,
@@ -1840,16 +2081,30 @@ private fun StreamsHubScreen(
     onBack: () -> Unit,
     onRefreshFirebase: () -> Unit = {},
     onRefreshTelegram: () -> Unit = {},
-    onDownloadAll: (List<Song>, String) -> Unit = { _, _ -> },
+    onOpenDownloadChooser: (String) -> Unit = {},
     onOpenSettings: () -> Unit,
     onPlaySongs: (List<Song>, Int) -> Unit,
     onSongMore: (Song) -> Unit
 ) {
     var filter by remember { mutableStateOf("ALL") } // ALL, ONEDRIVE, TELEGRAM
-    val shownSongs = when (filter) {
+    var isSearchOpen by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
+    val baseSongs = when (filter) {
         "ONEDRIVE" -> oneDriveSongs
         "TELEGRAM" -> telegramSongs
         else -> oneDriveSongs + telegramSongs
+    }
+    val shownSongs = remember(baseSongs, searchQuery) {
+        val q = searchQuery.trim()
+        if (q.isEmpty()) baseSongs
+        else baseSongs.filter { s ->
+            s.title.contains(q, ignoreCase = true) ||
+                s.artist.contains(q, ignoreCase = true) ||
+                s.albumArtist.contains(q, ignoreCase = true) ||
+                s.album.contains(q, ignoreCase = true) ||
+                s.genre.contains(q, ignoreCase = true) ||
+                (s.year > 0 && s.year.toString().contains(q))
+        }
     }
 
     Column(
@@ -1867,17 +2122,22 @@ private fun StreamsHubScreen(
             IconButton(onClick = onBack) {
                 Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back", tint = AppleRed)
             }
-            Text("Streams", color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-            if (shownSongs.isNotEmpty()) {
+            Text("Streams", color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+            IconButton(
+                onClick = {
+                    isSearchOpen = !isSearchOpen
+                    if (!isSearchOpen) searchQuery = ""
+                }
+            ) {
+                Icon(
+                    if (isSearchOpen) Icons.Rounded.Close else Icons.Rounded.Search,
+                    contentDescription = if (isSearchOpen) "Close search" else "Search streams",
+                    tint = Color.White
+                )
+            }
+            if (baseSongs.isNotEmpty()) {
                 IconButton(
-                    onClick = {
-                        val label = when (filter) {
-                            "ONEDRIVE" -> "OneDrive Stream"
-                            "TELEGRAM" -> "Telegram Stream"
-                            else -> "Streams"
-                        }
-                        onDownloadAll(shownSongs, label)
-                    },
+                    onClick = { onOpenDownloadChooser(filter) },
                     enabled = !isDownloadingAll
                 ) {
                     if (isDownloadingAll) {
@@ -1889,7 +2149,7 @@ private fun StreamsHubScreen(
                     } else {
                         Icon(
                             Icons.Rounded.ArrowDownward,
-                            contentDescription = "Download all missing songs to device",
+                            contentDescription = "Download or transfer songs",
                             tint = Color.White
                         )
                     }
@@ -1927,6 +2187,56 @@ private fun StreamsHubScreen(
                     .padding(horizontal = 13.dp, vertical = 7.dp)
             ) {
                 Text("Manage", color = Color(0xFF5AC8FA), fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+
+        if (isSearchOpen) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 8.dp)
+                    .height(38.dp)
+                    .clip(RoundedCornerShape(11.dp))
+                    .background(Color(0xFF1C1C1E))
+                    .padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(Icons.Rounded.Search, contentDescription = null, tint = AppleTextSecondary, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                    if (searchQuery.isEmpty()) {
+                        Text(
+                            when (filter) {
+                                "ONEDRIVE" -> "Search OneDrive songs…"
+                                "TELEGRAM" -> "Search Telegram songs…"
+                                else -> "Search all streams…"
+                            },
+                            color = AppleTextSecondary,
+                            fontSize = 14.sp,
+                            maxLines = 1
+                        )
+                    }
+                    BasicTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        singleLine = true,
+                        textStyle = TextStyle(color = Color.White, fontSize = 14.sp),
+                        cursorBrush = SolidColor(AppleRed),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                if (searchQuery.isNotEmpty()) {
+                    Spacer(Modifier.width(6.dp))
+                    Icon(
+                        Icons.Rounded.Close,
+                        contentDescription = "Clear search",
+                        tint = AppleTextSecondary,
+                        modifier = Modifier
+                            .size(18.dp)
+                            .clickable { searchQuery = "" }
+                    )
+                }
             }
         }
 
@@ -1970,7 +2280,8 @@ private fun StreamsHubScreen(
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    "No synced songs here yet. Tap Manage to connect or sync OneDrive / Telegram.",
+                    if (searchQuery.isNotBlank()) "No songs matching \"${searchQuery.trim()}\""
+                    else "No synced songs here yet. Tap Manage to connect or sync OneDrive / Telegram.",
                     color = AppleTextSecondary,
                     fontSize = 14.sp,
                     textAlign = TextAlign.Center
