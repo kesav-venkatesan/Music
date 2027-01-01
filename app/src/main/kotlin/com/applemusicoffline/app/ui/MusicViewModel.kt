@@ -1045,9 +1045,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             _ui.update { it.copy(showNowPlaying = true) }
             return
         }
-        // Cancel any previous in-flight Telegram bot resolve so Song A NEVER overwrites Song B!
+        // Cancel any previous in-flight Telegram bot resolve & immediately pause/abort the old stream
+        // so Song 1 NEVER plays over Song 2 or falsely lights up Song 2's Pause/Playing button!
         activeTdlibPlayJob?.cancel()
         val myNonce = tdlibPlayNonce.incrementAndGet()
+        playback.stopForIncomingTdlibSwitch()
         val displayTitle = appleTrackMeta?.title ?: candidate.title
         // KEEP the Standard | Hi-Res results drawer intact underneath so closing Now Playing returns right here!
         _ui.update {
@@ -1065,7 +1067,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 if (myNonce != tdlibPlayNonce.get()) return@launch
                 if (r == null) {
-                    _ui.update { it.copy(activeTdlibResolvingId = null) }
+                    playback.clearTdlibBufferingState()
+                    _ui.update { it.copy(activeTdlibResolvingId = null, activeTdlibCandidateId = null) }
                     com.applemusicoffline.app.data.CloudUploadNotifier.showError(app, displayTitle, "Telegram Bot Error", msg)
                     showToast(msg)
                     return@launch
@@ -1078,14 +1081,16 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
             val fileId = resolved.tdlibFileId ?: run {
                 val err = "Bot did not return a playable Telegram file."
-                _ui.update { it.copy(activeTdlibResolvingId = null) }
+                playback.clearTdlibBufferingState()
+                _ui.update { it.copy(activeTdlibResolvingId = null, activeTdlibCandidateId = null) }
                 com.applemusicoffline.app.data.CloudUploadNotifier.showError(app, displayTitle, "Telegram Playback Error", err)
                 showToast(err)
                 return@launch
             }
             if (resolved.audioSpec.extension in setOf("dsf", "dff", "wv")) {
                 val err = "${resolved.audioSpec.codec} requires an external decoder — download it to keep untouched."
-                _ui.update { it.copy(activeTdlibResolvingId = null) }
+                playback.clearTdlibBufferingState()
+                _ui.update { it.copy(activeTdlibResolvingId = null, activeTdlibCandidateId = null) }
                 com.applemusicoffline.app.data.CloudUploadNotifier.showError(app, displayTitle, "Unsupported Format", err)
                 showToast(err)
                 return@launch
@@ -1095,9 +1100,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 expectedSize = resolved.fileSizeBytes,
                 mimeType = resolved.mimeType
             )
+            if (myNonce != tdlibPlayNonce.get()) return@launch
             if (proxyUrl == null) {
                 val err = "Could not start TDLib stream proxy — check Telegram connection."
-                _ui.update { it.copy(activeTdlibResolvingId = null) }
+                playback.clearTdlibBufferingState()
+                _ui.update { it.copy(activeTdlibResolvingId = null, activeTdlibCandidateId = null) }
                 com.applemusicoffline.app.data.CloudUploadNotifier.showError(app, displayTitle, "Telegram Stream Error", err)
                 showToast(err)
                 return@launch

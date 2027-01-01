@@ -88,6 +88,22 @@ object TdlibManager {
     val incomingMessages: SharedFlow<TdApi.Message> = _incomingMessages.asSharedFlow()
 
     private val botChatCache = ConcurrentHashMap<String, Long>()
+    private data class RecentBotClick(val tokens: Set<String>, val clickedAtMs: Long)
+    private val recentClicksByChat = ConcurrentHashMap<Long, RecentBotClick>()
+
+    private val titleStopWords = setOf(
+        "the", "and", "for", "from", "with", "feat", "ft", "by", "of", "in", "on", "to",
+        "mp3", "flac", "wav", "m4a", "aac", "ogg", "opus", "alac", "dsd", "dsf", "audio",
+        "song", "songs", "track", "music", "hires", "lossless", "standard", "cd", "kbps",
+        "khz", "bit", "mb", "official", "full", "version", "mix", "original", "ost", "bgm"
+    )
+
+    private fun extractMatchTokens(raw: String): Set<String> =
+        raw.lowercase()
+            .replace(Regex("""[^a-z0-9]+"""), " ")
+            .split(' ')
+            .filter { it.length >= 2 && it !in titleStopWords }
+            .toSet()
 
     // ---- Persisted Settings ----
 
@@ -391,6 +407,8 @@ object TdlibManager {
         val sentMsgId = java.util.concurrent.atomic.AtomicLong(0L)
         val nonSongReplyAtMs = java.util.concurrent.atomic.AtomicLong(0L)
         val nonSongReplyText = java.util.concurrent.atomic.AtomicReference("")
+        val firstDirectAudioAtMs = java.util.concurrent.atomic.AtomicLong(0L)
+        val lastDirectAudioAtMs = java.util.concurrent.atomic.AtomicLong(0L)
         val requestStartMs = System.currentTimeMillis()
 
         fun extractPlainText(msg: TdApi.Message): String = when (val c = msg.content) {
@@ -427,7 +445,14 @@ object TdlibManager {
             if (parsed.isNotEmpty()) {
                 synchronized(collected) {
                     for (c in parsed) {
-                        if (seenIds.add(c.id)) collected.add(c)
+                        if (seenIds.add(c.id)) {
+                            collected.add(c)
+                            if (!c.isInlineButton) {
+                                val now = System.currentTimeMillis()
+                                firstDirectAudioAtMs.compareAndSet(0L, now)
+                                lastDirectAudioAtMs.set(now)
+                            }
+                        }
                     }
                 }
                 if (parsed.any { it.isInlineButton } || collected.size >= 5) {
@@ -456,23 +481,35 @@ object TdlibManager {
             incomingMessages.collect { msg -> ingestMessage(msg) }
         }
         val pollJob = scope.launch {
-            // Fast poll check (~0.9s): catches edited "Searching..." messages & quick replies reliably!
-            kotlinx.coroutines.delay(900L)
+            // Fast adaptive polling: catches bot replies & edited "Searching..." messages in ~250ms!
+            kotlinx.coroutines.delay(250L)
             while (!done.isCompleted) {
-                val hist = send(TdApi.GetChatHistory(chatId, 0L, 0, 8, false)) as? TdApi.Messages
+                val hist = send(TdApi.GetChatHistory(chatId, 0L, 0, 10, false)) as? TdApi.Messages
                 hist?.messages?.forEach { m -> ingestMessage(m) }
                 if (done.isCompleted) break
-                val nonSongAt = nonSongReplyAtMs.get()
-                if (collected.isEmpty() && nonSongAt > 0L) {
-                    val sinceNonSong = System.currentTimeMillis() - nonSongAt
-                    val totalElapsed = System.currentTimeMillis() - requestStartMs
-                    // If bot sent a real non-song reply (NOT "Searching...") and no songs arrived within ~2.5s, mark Not Found!
-                    if (sinceNonSong >= 2_500L && totalElapsed >= 3_000L) {
+                val now = System.currentTimeMillis()
+                val firstDirect = firstDirectAudioAtMs.get()
+                if (firstDirect > 0L && collected.none { it.isInlineButton }) {
+                    // Direct audio bot (1–4 songs): settle quickly instead of waiting the full 16s timeout!
+                    val sinceLast = now - lastDirectAudioAtMs.get()
+                    val sinceFirst = now - firstDirect
+                    if (sinceLast >= 1_100L || sinceFirst >= 3_500L) {
                         done.complete(Unit)
                         break
                     }
                 }
-                kotlinx.coroutines.delay(900L)
+                val nonSongAt = nonSongReplyAtMs.get()
+                if (collected.isEmpty() && nonSongAt > 0L) {
+                    val sinceNonSong = now - nonSongAt
+                    val totalElapsed = now - requestStartMs
+                    // If bot sent a real non-song reply (NOT "Searching...") and no songs arrived within ~2.2s, mark Not Found!
+                    if (sinceNonSong >= 2_200L && totalElapsed >= 2_600L) {
+                        done.complete(Unit)
+                        break
+                    }
+                }
+                val elapsed = now - requestStartMs
+                kotlinx.coroutines.delay(if (elapsed < 3_500L) 250L else 600L)
             }
         }
 
@@ -496,7 +533,7 @@ object TdlibManager {
 
             withTimeoutOrNull(timeoutMs) { done.await() }
             if (collected.isNotEmpty() && collected.none { it.isInlineButton }) {
-                kotlinx.coroutines.delay(900L)
+                kotlinx.coroutines.delay(200L)
             }
         } finally {
             listenerJob.cancel()
@@ -636,24 +673,61 @@ object TdlibManager {
         val preExistingMsgIds = preMessages.map { it.id }.toSet()
         val found = CompletableDeferred<TelegramBotCandidate>()
 
+        val currentTokens = extractMatchTokens("${candidate.title} ${candidate.botButtonText.orEmpty()}")
+        val nowStart = System.currentTimeMillis()
+        val prevClick = recentClicksByChat[candidate.chatId]?.takeIf {
+            (nowStart - it.clickedAtMs) < 90_000L && it.tokens.isNotEmpty() && it.tokens != currentTokens
+        }
+        recentClicksByChat[candidate.chatId] = RecentBotClick(currentTokens, nowStart)
+        val fallbackUnmatched = java.util.concurrent.atomic.AtomicReference<TelegramBotCandidate?>(null)
+        val fallbackSeenAtMs = java.util.concurrent.atomic.AtomicLong(0L)
+
+        fun isLikelyStalePriorReply(audio: TelegramBotCandidate): Boolean {
+            if (prevClick == null || currentTokens.isEmpty()) return false
+            val audioTokens = extractMatchTokens("${audio.title} ${audio.fileName} ${audio.artist}")
+            if (audioTokens.isEmpty()) return false
+            val currHits = audioTokens.count { it in currentTokens }
+            val prevHits = audioTokens.count { it in prevClick.tokens }
+            // Late delivery from the previously cancelled song! Ignore it so Song 2 never steals Song 1.
+            return prevHits > 0 && currHits == 0
+        }
+
         fun checkMsg(msg: TdApi.Message) {
             if (msg.chatId != candidate.chatId || msg.isOutgoing) return
             if (msg.id <= baseMsgId || msg.id in preExistingMsgIds) return
             val items = parseBotMessage(msg, originalQuery, null)
-            val realAudio = items.firstOrNull { it.tdlibFileId != null }
-            if (realAudio != null) found.complete(realAudio)
+            val realAudio = items.firstOrNull { it.tdlibFileId != null } ?: return
+            if (isLikelyStalePriorReply(realAudio)) {
+                return
+            }
+            val audioTokens = extractMatchTokens("${realAudio.title} ${realAudio.fileName} ${realAudio.artist}")
+            val currHits = if (currentTokens.isEmpty()) 1 else audioTokens.count { it in currentTokens }
+            if (currHits > 0 || prevClick == null) {
+                found.complete(realAudio)
+            } else {
+                // Opaque filename while a prior click is still active: hold briefly for a stronger match.
+                if (fallbackUnmatched.compareAndSet(null, realAudio)) {
+                    fallbackSeenAtMs.set(System.currentTimeMillis())
+                }
+            }
         }
 
         val listener = scope.launch {
             incomingMessages.collect { msg -> checkMsg(msg) }
         }
         val pollJob = scope.launch {
-            kotlinx.coroutines.delay(1000L)
+            kotlinx.coroutines.delay(250L)
             while (!found.isCompleted) {
-                val hist = send(TdApi.GetChatHistory(candidate.chatId, 0L, 0, 10, false)) as? TdApi.Messages
+                val hist = send(TdApi.GetChatHistory(candidate.chatId, 0L, 0, 12, false)) as? TdApi.Messages
                 hist?.messages?.forEach { checkMsg(it) }
                 if (found.isCompleted) break
-                kotlinx.coroutines.delay(1200L)
+                val fb = fallbackUnmatched.get()
+                if (fb != null && (System.currentTimeMillis() - fallbackSeenAtMs.get()) >= 1_500L) {
+                    found.complete(fb)
+                    break
+                }
+                val elapsed = System.currentTimeMillis() - nowStart
+                kotlinx.coroutines.delay(if (elapsed < 5_000L) 350L else 750L)
             }
         }
 
@@ -681,11 +755,15 @@ object TdlibManager {
             var audio = withTimeoutOrNull(effectiveTimeoutMs) { found.await() }
             if (audio == null) {
                 // One final history sweep before declaring timeout (catches late bot deliveries!)
-                val finalHist = send(TdApi.GetChatHistory(candidate.chatId, 0L, 0, 12, false)) as? TdApi.Messages
-                audio = finalHist?.messages.orEmpty()
+                val finalHist = send(TdApi.GetChatHistory(candidate.chatId, 0L, 0, 14, false)) as? TdApi.Messages
+                val candidatesFromFinal = finalHist?.messages.orEmpty()
                     .filter { it.chatId == candidate.chatId && !it.isOutgoing && it.id > baseMsgId && it.id !in preExistingMsgIds }
                     .flatMap { parseBotMessage(it, originalQuery, null) }
-                    .firstOrNull { it.tdlibFileId != null }
+                    .filter { it.tdlibFileId != null && !isLikelyStalePriorReply(it) }
+                audio = candidatesFromFinal.firstOrNull { cand ->
+                    val t = extractMatchTokens("${cand.title} ${cand.fileName} ${cand.artist}")
+                    currentTokens.isEmpty() || t.any { it in currentTokens }
+                } ?: fallbackUnmatched.get() ?: candidatesFromFinal.firstOrNull()
             }
             if (audio != null) audio to "Audio ready (${audio.audioSpec.shortBadge()})"
             else if (botAnswerText.isNotBlank()) {

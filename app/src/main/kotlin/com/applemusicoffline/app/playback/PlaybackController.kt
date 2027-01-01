@@ -1132,6 +1132,33 @@ class PlaybackController(
     }
 
     /**
+     * Immediately stops active audio + aborts any prior TDLib/proxy download the instant the user
+     * switches to a different Telegram bot song, so the old song NEVER keeps playing or falsely
+     * marks the newly tapped song as "playing" while it resolves.
+     */
+    fun stopForIncomingTdlibSwitch() {
+        ActivePreviewAudioBridge.stopActiveDemoPreview()
+        runCatching { controller?.pause() }
+        activeProxySongId?.let { com.applemusicoffline.app.data.TelegramStreamProxy.abortSession(it) }
+        activeProxySongId = null
+        activeTdlibFileId?.let { com.applemusicoffline.app.data.TdlibStreamProxy.abortSession(it) }
+        activeTdlibFileId = null
+        activeTdlibSongId?.let { com.applemusicoffline.app.data.TdlibStreamProxy.abortSongSession(it) }
+        activeTdlibSongId = null
+        activeChunkFetchJob?.cancel()
+        activeChunkFetchJob = null
+        activeStreamResolveJob?.cancel()
+        activeStreamResolveJob = null
+        isFetchingChunkedSongId = null
+        pendingSeekTargetMs = null
+        _state.update { it.copy(isPlaying = false, isBuffering = true) }
+    }
+
+    fun clearTdlibBufferingState() {
+        _state.update { it.copy(isBuffering = false) }
+    }
+
+    /**
      * Streams a full-length Telegram MTProto (TDLib) audio file BEFORE downloading it,
      * using our local loopback HTTP Range proxy so users can play AND seek anywhere!
      */

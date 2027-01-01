@@ -71,6 +71,7 @@ object TdlibStreamProxy {
 
     @Volatile private var serverSocket: ServerSocket? = null
     @Volatile private var serverPort: Int = -1
+    @Volatile private var lastSingleFileId: Int? = null
     private val serverLock = Any()
 
     private const val FAST_START_BYTES = 16L * 1024L // Instant playback start at 16 KB!
@@ -106,6 +107,15 @@ object TdlibStreamProxy {
         if (total <= 1024L) return null
         val key = "f_${fileId}_${sessionSeq.incrementAndGet()}"
         val port = runCatching { ensureStarted() }.getOrElse { return null }
+        // Abort any DIFFERENT prior single-file download immediately so Song 1 never steals MTProto
+        // bandwidth from Song 2! Keep same-fileId replay fast without cancelling its cache prefix.
+        val prevSingle = lastSingleFileId
+        if (prevSingle != null && prevSingle != fileId) {
+            activeKeyByFileId.remove(prevSingle)?.let { prevKey ->
+                sessions.remove(prevKey)?.abort()
+            } ?: TdlibManager.pauseTdlibDownload(prevSingle)
+        }
+        lastSingleFileId = fileId
         // Advance epoch of any prior session for the SAME fileId WITHOUT issuing CancelDownloadFile
         // (an async CancelDownloadFile racing against DownloadFile stalls replaying the same song!)
         activeKeyByFileId.put(fileId, key)?.let { oldKey ->
@@ -158,6 +168,7 @@ object TdlibStreamProxy {
     }
 
     fun abortSession(fileId: Int) {
+        if (lastSingleFileId == fileId) lastSingleFileId = null
         val oldKey = activeKeyByFileId.remove(fileId)
         if (oldKey != null) {
             sessions.remove(oldKey)?.abort()
