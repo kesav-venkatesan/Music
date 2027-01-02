@@ -210,11 +210,13 @@ object GlobalMusicClient {
         Thread(r, "discover-portrait-net").apply { isDaemon = true }
     }
     // Cached daemon pool for ALL Discover catalog/search/soundtrack network calls
-    // (never permanently wedges if Dispatchers.IO or OS TCP sockets stall on mobile data!)
+    // (never deadlocks on nested async submits; searchGlobal cancels superseded futures via activeSearchFutures!)
     private val personNetExecutor = java.util.concurrent.Executors.newCachedThreadPool { r ->
         Thread(r, "discover-person-net").apply { isDaemon = true }
     }
     private val personNetDispatcher = personNetExecutor.asCoroutineDispatcher()
+    private val activeSearchSeq = java.util.concurrent.atomic.AtomicLong(0L)
+    private val activeSearchFutures = java.util.Collections.synchronizedList(mutableListOf<java.util.concurrent.Future<*>>())
     private val WIKI_UA = "AppleMusicOffline/2.3 (Android music player; https://example.org/applemusicoffline)"
     @Volatile var lastPersonLoadError: String? = null
     @Volatile var lastPersonLoadSummary: String = ""
@@ -499,29 +501,47 @@ object GlobalMusicClient {
     ) {
         kotlinx.coroutines.runBlocking {
             val q = rawQuery.trim()
-            if (q.isBlank()) return@runBlocking GlobalSearchResponse(emptyList(), emptyList())
+            if (q.length < 2) return@runBlocking GlobalSearchResponse(emptyList(), emptyList())
+            val mySeq = activeSearchSeq.incrementAndGet()
+            // Cancel any in-flight HTTP futures from the previous keystroke so typing never piles up threads!
+            synchronized(activeSearchFutures) {
+                activeSearchFutures.forEach { runCatching { it.cancel(true) } }
+                activeSearchFutures.clear()
+            }
 
             val region = countryCode.trim().uppercase().ifBlank { "IN" }
             val cacheKey = "${q.lowercase()}|$languageFilter|$region|${preferredLanguage.lowercase()}"
             synchronized(searchCache) { searchCache[cacheKey] }?.let { return@runBlocking it }
 
-            val saavnAlbumsFut = runCatching { personNetExecutor.submit<List<GlobalAlbum>> { queryJioSaavnAlbums(q, limit = 40) } }.getOrNull()
-            val saavnTracksFut = runCatching { personNetExecutor.submit<List<GlobalTrack>> { queryJioSaavnSongs(q, limit = 40) } }.getOrNull()
-            val aFut = runCatching { personNetExecutor.submit<List<GlobalAlbum>> { queryItunesAlbums(q, limit = 30, country = region) } }.getOrNull()
-            val tFut = runCatching { personNetExecutor.submit<List<GlobalTrack>> { queryItunesSongs(q, limit = 40, country = region) } }.getOrNull()
+            // Tight initial page limits so typing in Discovery never hangs the phone!
+            // Extra songs load on demand via `fetchMoreSearchTracksPage` as the user scrolls to the end.
+            val saavnAlbumsFut = runCatching { personNetExecutor.submit<List<GlobalAlbum>> { queryJioSaavnAlbums(q, limit = 15) } }.getOrNull()
+            val saavnTracksFut = runCatching { personNetExecutor.submit<List<GlobalTrack>> { queryJioSaavnSongs(q, limit = 20) } }.getOrNull()
+            val aFut = runCatching { personNetExecutor.submit<List<GlobalAlbum>> { queryItunesAlbums(q, limit = 12, country = region) } }.getOrNull()
+            val tFut = runCatching { personNetExecutor.submit<List<GlobalTrack>> { queryItunesSongs(q, limit = 20, country = region) } }.getOrNull()
             val pFut = runCatching { personNetExecutor.submit<List<GlobalPersonCollection>> { kotlinx.coroutines.runBlocking { detectPeopleMatches(q) } } }.getOrNull()
             val sFut = if (q.length >= 4) runCatching { personNetExecutor.submit<String?> { fetchSpellingSuggestion(q) } }.getOrNull() else null
+            listOfNotNull(saavnAlbumsFut, saavnTracksFut, aFut, tFut, pFut, sFut).let { futs ->
+                synchronized(activeSearchFutures) {
+                    if (activeSearchSeq.get() == mySeq) activeSearchFutures.addAll(futs)
+                    else futs.forEach { runCatching { it.cancel(true) } }
+                }
+            }
 
             val mergedAlbums = mergeAlbumsSmart(
-                runCatching { aFut?.get(7, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull().orEmpty(),
-                runCatching { saavnAlbumsFut?.get(7, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull().orEmpty()
+                runCatching { aFut?.get(6, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull().orEmpty(),
+                runCatching { saavnAlbumsFut?.get(6, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull().orEmpty()
             )
             val mergedTracks = mergeTracksSmart(
-                runCatching { tFut?.get(7, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull().orEmpty(),
-                runCatching { saavnTracksFut?.get(7, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull().orEmpty()
+                runCatching { tFut?.get(6, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull().orEmpty(),
+                runCatching { saavnTracksFut?.get(6, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull().orEmpty()
             )
-            val peopleMatches = runCatching { pFut?.get(7, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull().orEmpty()
-            val wikiSuggestion = runCatching { sFut?.get(5, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull()
+            val peopleMatches = runCatching { pFut?.get(6, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull().orEmpty()
+            val wikiSuggestion = runCatching { sFut?.get(4, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull()
+
+            if (activeSearchSeq.get() != mySeq) {
+                return@runBlocking GlobalSearchResponse(emptyList(), emptyList())
+            }
 
             var albums = mergedAlbums
             var tracks = mergedTracks
@@ -538,21 +558,21 @@ object GlobalMusicClient {
             }
             if (cleanWikiSug != null) {
                 corrected = cleanWikiSug
-                if (weakInitialResults) {
-                    val saj = runCatching { personNetExecutor.submit<List<GlobalAlbum>> { queryJioSaavnAlbums(cleanWikiSug, limit = 20) } }.getOrNull()
-                    val stj = runCatching { personNetExecutor.submit<List<GlobalTrack>> { queryJioSaavnSongs(cleanWikiSug, limit = 30) } }.getOrNull()
-                    val aj = runCatching { personNetExecutor.submit<List<GlobalAlbum>> { queryItunesAlbums(cleanWikiSug, limit = 14, country = region) } }.getOrNull()
-                    val tj = runCatching { personNetExecutor.submit<List<GlobalTrack>> { queryItunesSongs(cleanWikiSug, limit = 30, country = region) } }.getOrNull()
+                if (weakInitialResults && activeSearchSeq.get() == mySeq) {
+                    val saj = runCatching { personNetExecutor.submit<List<GlobalAlbum>> { queryJioSaavnAlbums(cleanWikiSug, limit = 10) } }.getOrNull()
+                    val stj = runCatching { personNetExecutor.submit<List<GlobalTrack>> { queryJioSaavnSongs(cleanWikiSug, limit = 15) } }.getOrNull()
+                    val aj = runCatching { personNetExecutor.submit<List<GlobalAlbum>> { queryItunesAlbums(cleanWikiSug, limit = 10, country = region) } }.getOrNull()
+                    val tj = runCatching { personNetExecutor.submit<List<GlobalTrack>> { queryItunesSongs(cleanWikiSug, limit = 15, country = region) } }.getOrNull()
                     val pj = runCatching { personNetExecutor.submit<List<GlobalPersonCollection>> { kotlinx.coroutines.runBlocking { detectPeopleMatches(cleanWikiSug) } } }.getOrNull()
                     val retryAlbums = mergeAlbumsSmart(
-                        runCatching { aj?.get(5, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull().orEmpty(),
-                        runCatching { saj?.get(5, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull().orEmpty()
+                        runCatching { aj?.get(4, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull().orEmpty(),
+                        runCatching { saj?.get(4, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull().orEmpty()
                     )
                     val retryTracks = mergeTracksSmart(
-                        runCatching { tj?.get(5, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull().orEmpty(),
-                        runCatching { stj?.get(5, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull().orEmpty()
+                        runCatching { tj?.get(4, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull().orEmpty(),
+                        runCatching { stj?.get(4, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull().orEmpty()
                     )
-                    val retryPeople = runCatching { pj?.get(5, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull().orEmpty()
+                    val retryPeople = runCatching { pj?.get(4, java.util.concurrent.TimeUnit.SECONDS) }.getOrNull().orEmpty()
                     if (retryTracks.isNotEmpty() || retryAlbums.isNotEmpty() || retryPeople.isNotEmpty()) {
                         albums = mergeAlbumsSmart(retryAlbums, albums)
                         tracks = mergeTracksSmart(retryTracks, tracks)
@@ -561,7 +581,7 @@ object GlobalMusicClient {
                 }
             }
 
-            if (weakInitialResults && geminiApiKey.isNotBlank() && q.length >= 4) {
+            if (weakInitialResults && geminiApiKey.isNotBlank() && q.length >= 4 && activeSearchSeq.get() == mySeq) {
                 val aiCanon = silentAiResolveQuery(q, geminiApiKey, selectedGeminiModel, preferredLanguage, locationHint)
                 val cleanAi = aiCanon?.trim()?.takeIf {
                     it.isNotBlank() &&
@@ -569,10 +589,10 @@ object GlobalMusicClient {
                         !it.equals(corrected, ignoreCase = true) &&
                         it.lowercase().replace(Regex("""[^a-z0-9]"""), "") != normRaw
                 }
-                if (cleanAi != null) {
+                if (cleanAi != null && activeSearchSeq.get() == mySeq) {
                     if (corrected == null) corrected = cleanAi
-                    val aa = mergeAlbumsSmart(queryItunesAlbums(cleanAi, limit = 14, country = region), queryJioSaavnAlbums(cleanAi, limit = 20))
-                    val tt = mergeTracksSmart(queryItunesSongs(cleanAi, limit = 30, country = region), queryJioSaavnSongs(cleanAi, limit = 30))
+                    val aa = mergeAlbumsSmart(queryItunesAlbums(cleanAi, limit = 10, country = region), queryJioSaavnAlbums(cleanAi, limit = 10))
+                    val tt = mergeTracksSmart(queryItunesSongs(cleanAi, limit = 15, country = region), queryJioSaavnSongs(cleanAi, limit = 15))
                     val pp = detectPeopleMatches(cleanAi)
                     if (aa.isNotEmpty() || tt.isNotEmpty() || pp.isNotEmpty()) {
                         albums = mergeAlbumsSmart(aa, albums)
@@ -1629,7 +1649,7 @@ object GlobalMusicClient {
             timeoutMs = 7_500L,
             fallback = SaavnSongPage(emptyList(), 0, hasMore = false)
         ) {
-            queryJioSaavnSongsPaged(q, page = page, pageSize = 40)
+            queryJioSaavnSongsPaged(q, page = page, pageSize = 20)
         }
         val filtered = filterByLanguage(pageResult.tracks, languageFilter)
         val appended = filtered.filter { t -> seenKeys.add(dedupSongKey(t)) }

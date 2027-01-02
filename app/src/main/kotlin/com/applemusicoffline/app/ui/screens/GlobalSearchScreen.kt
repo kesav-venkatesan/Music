@@ -755,9 +755,18 @@ fun GlobalSearchScreen(
         }
     }
 
-    val findCloudMatch: (GlobalTrack) -> Song? = remember(cloudSongs, manualDiscoverLinks, aiMatchRevision) {
+    val cloudMatchMemo = remember(cloudSongs, manualDiscoverLinks, aiMatchRevision) {
+        HashMap<Long, Song?>()
+    }
+    val findCloudMatch: (GlobalTrack) -> Song? = remember(cloudMatchMemo, cloudSongs, manualDiscoverLinks) {
         { track: GlobalTrack ->
-            com.applemusicoffline.app.data.FirebaseCatalogStore.findMatchingCloudSong(track, cloudSongs, manualDiscoverLinks)
+            if (cloudMatchMemo.containsKey(track.trackId)) {
+                cloudMatchMemo[track.trackId]
+            } else {
+                val hit = com.applemusicoffline.app.data.FirebaseCatalogStore.findMatchingCloudSong(track, cloudSongs, manualDiscoverLinks)
+                cloudMatchMemo[track.trackId] = hit
+                hit
+            }
         }
     }
 
@@ -1034,23 +1043,26 @@ fun GlobalSearchScreen(
             val info = sessionState.moviesListState.layoutInfo
             val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: -1
             val total = info.totalItemsCount
-            lastVisible to total
+            val hasScrolled = sessionState.moviesListState.firstVisibleItemIndex > 0 ||
+                sessionState.moviesListState.isScrollInProgress
+            Triple(lastVisible, total, hasScrolled)
         }
             .distinctUntilChanged()
-            .collect { (lastVisible, total) ->
-                if (total > 0 && lastVisible >= (total - 5) && loadMoreMoviesError == null) {
+            .collect { (lastVisible, total, hasScrolled) ->
+                if (hasScrolled && total > 0 && lastVisible >= (total - 2) && loadMoreMoviesError == null) {
                     triggerLoadMoreMovies()
                 }
             }
     }
 
-    // Active-scroll loader for Search Results songs (`tracks`)
+    // Active-scroll pagination loader for Search Results songs (`tracks`):
+    // Strictly loads 15 songs per step ONLY when the user scrolls to the end (or taps Load More)!
     fun triggerLoadMoreTracks() {
         val qNow = query.trim()
-        if (qNow.isBlank() || isLoading || isLoadingMoreTracks) return
+        if (qNow.length < 2 || isLoading || isLoadingMoreTracks) return
         val visibleLimit = sessionState.visibleTracksLimitState.value
         if (visibleLimit < tracks.size) {
-            sessionState.visibleTracksLimitState.value = (visibleLimit + 20).coerceAtMost(tracks.size)
+            sessionState.visibleTracksLimitState.value = (visibleLimit + 15).coerceAtMost(tracks.size)
             return
         }
         if (!hasMoreRemoteTracks) return
@@ -1067,7 +1079,8 @@ fun GlobalSearchScreen(
                 if (query.trim() == qNow) {
                     if (res.appended.isNotEmpty()) {
                         tracks = tracks + res.appended
-                        sessionState.visibleTracksLimitState.value += res.appended.size.coerceAtLeast(20)
+                        sessionState.visibleTracksLimitState.value = (sessionState.visibleTracksLimitState.value + 15)
+                            .coerceAtMost(tracks.size)
                     }
                     nextTracksSaavnPage = res.nextPage
                     hasMoreRemoteTracks = res.hasMoreRemote
@@ -1080,16 +1093,18 @@ fun GlobalSearchScreen(
     }
 
     LaunchedEffect(query, tracks.size, hasMoreRemoteTracks, isLoading, isLoadingMoreTracks) {
-        if (query.isBlank() || isLoading) return@LaunchedEffect
+        if (query.trim().length < 2 || isLoading) return@LaunchedEffect
         snapshotFlow {
             val info = sessionState.searchResultsListState.layoutInfo
             val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: -1
             val total = info.totalItemsCount
-            lastVisible to total
+            val hasScrolled = sessionState.searchResultsListState.firstVisibleItemIndex > 0 ||
+                sessionState.searchResultsListState.isScrollInProgress
+            Triple(lastVisible, total, hasScrolled)
         }
             .distinctUntilChanged()
-            .collect { (lastVisible, total) ->
-                if (total > 0 && lastVisible >= (total - 5) && loadMoreTracksError == null) {
+            .collect { (lastVisible, total, hasScrolled) ->
+                if (hasScrolled && total > 0 && lastVisible >= (total - 2) && loadMoreTracksError == null) {
                     triggerLoadMoreTracks()
                 }
             }
@@ -1118,25 +1133,27 @@ fun GlobalSearchScreen(
     // ALWAYS search Apple Music & Wikipedia for accurate song details, artwork, movies & albums —
     // even when Telegram Real Audio Mode is ON! (Playing a song routes through TDLib Telegram bot.)
     LaunchedEffect(query, selectedLanguage) {
-        if (query.isNotBlank()) {
-            val searchKey = "$query|||$selectedLanguage"
+        val cleanQ = query.trim()
+        if (cleanQ.length >= 2) {
+            val searchKey = "$cleanQ|||$selectedLanguage"
             if (sessionState.lastSearchedQueryKey == searchKey &&
                 (tracks.isNotEmpty() || albums.isNotEmpty() || matchedPeople.isNotEmpty() || !isLoading)
             ) {
                 return@LaunchedEffect
             }
-            delay(420L)
+            // Smooth debounce so typing a movie or artist name never spams the network or hangs the UI
+            delay(650L)
             sessionState.lastSearchedQueryKey = searchKey
             isLoading = true
             runCatching { sessionState.searchResultsListState.requestScrollToItem(0) }
-            sessionState.visibleTracksLimitState.value = 20
+            sessionState.visibleTracksLimitState.value = 15
             nextTracksSaavnPage = 2
             hasMoreRemoteTracks = true
             isLoadingMoreTracks = false
             loadMoreTracksError = null
             loadStatusText = "Searching…"
             val searchWatchdog = launch {
-                delay(15_000L)
+                delay(14_000L)
                 if (isLoading && sessionState.lastSearchedQueryKey == searchKey) {
                     isLoading = false
                 }
@@ -1144,7 +1161,7 @@ fun GlobalSearchScreen(
             try {
                 val userProfile = com.applemusicoffline.app.data.UserProfileStore.load(context)
                 val res = GlobalMusicClient.searchGlobal(
-                    rawQuery = query,
+                    rawQuery = cleanQ,
                     languageFilter = selectedLanguage,
                     geminiApiKey = geminiApiKey,
                     selectedGeminiModel = selectedGeminiModel,
@@ -1152,19 +1169,29 @@ fun GlobalSearchScreen(
                     preferredLanguage = userProfile.preferredLanguage,
                     locationHint = userProfile.locationSummary
                 )
-                matchedPeople = res.matchedPeople
-                albums = res.albums
-                tracks = res.tracks
-                correctedQuery = res.correctedQuery
-                loadStatusText = buildString {
-                    if (res.matchedPeople.isNotEmpty()) append("${res.matchedPeople.size} star · ")
-                    if (res.albums.isNotEmpty()) append("${res.albums.size} albums · ")
-                    append("${res.tracks.size} songs")
+                if (sessionState.lastSearchedQueryKey == searchKey) {
+                    matchedPeople = res.matchedPeople
+                    albums = res.albums
+                    tracks = res.tracks
+                    correctedQuery = res.correctedQuery
+                    hasMoreRemoteTracks = res.tracks.size >= 15
+                    loadStatusText = buildString {
+                        if (res.matchedPeople.isNotEmpty()) append("${res.matchedPeople.size} star · ")
+                        if (res.albums.isNotEmpty()) append("${res.albums.size} albums · ")
+                        append("${res.tracks.size} songs")
+                    }
                 }
             } finally {
                 searchWatchdog.cancel()
-                isLoading = false
+                if (sessionState.lastSearchedQueryKey == searchKey) {
+                    isLoading = false
+                }
             }
+        } else if (cleanQ.isNotEmpty()) {
+            // Single character: don't trigger heavy multi-API searches yet!
+            sessionState.lastSearchedQueryKey = null
+            isLoading = false
+            loadStatusText = "Type at least 2 letters to search"
         } else if (selectedDirector == null && selectedActor == null) {
             sessionState.lastSearchedQueryKey = null
             sessionState.loadedPersonKey = null
@@ -2434,11 +2461,30 @@ fun GlobalSearchScreen(
                             }
                         }
                         item(key = "row_albums") {
+                            var visibleAlbumLimit by remember(query, selectedLanguage, movieSortOrder) { mutableStateOf(10) }
+                            val albumRowState = androidx.compose.foundation.lazy.rememberLazyListState()
+                            LaunchedEffect(sortedSearchAlbums.size) {
+                                snapshotFlow {
+                                    val info = albumRowState.layoutInfo
+                                    val last = info.visibleItemsInfo.lastOrNull()?.index ?: -1
+                                    val total = info.totalItemsCount
+                                    val scrolled = albumRowState.firstVisibleItemIndex > 0 || albumRowState.isScrollInProgress
+                                    Triple(last, total, scrolled)
+                                }
+                                    .distinctUntilChanged()
+                                    .collect { (last, total, scrolled) ->
+                                        if (scrolled && total > 0 && last >= total - 2 && visibleAlbumLimit < sortedSearchAlbums.size) {
+                                            visibleAlbumLimit = (visibleAlbumLimit + 10).coerceAtMost(sortedSearchAlbums.size)
+                                        }
+                                    }
+                            }
+                            val shownAlbums = sortedSearchAlbums.take(visibleAlbumLimit)
                             LazyRow(
+                                state = albumRowState,
                                 contentPadding = PaddingValues(horizontal = 16.dp),
                                 horizontalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
-                                items(sortedSearchAlbums, key = { "ga_${it.collectionId}" }) { alb ->
+                                items(shownAlbums, key = { "ga_${it.collectionId}" }) { alb ->
                                     Column(
                                         modifier = Modifier
                                             .width(138.dp)
@@ -2636,24 +2682,31 @@ fun GlobalSearchScreen(
                                     Row(
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(20.dp))
+                                            .background(AppleCard)
                                             .clickable {
                                                 loadMoreTracksError = null
                                                 triggerLoadMoreTracks()
                                             }
-                                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                                            .padding(horizontal = 18.dp, vertical = 9.dp),
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                                     ) {
-                                        if (loadMoreTracksError != null) {
-                                            Icon(Icons.Rounded.Refresh, null, tint = AppleRed, modifier = Modifier.size(16.dp))
-                                            Text("Tap to load more songs", color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
-                                        } else {
-                                            CircularProgressIndicator(
-                                                color = AppleRed,
-                                                strokeWidth = 2.dp,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                            Text("Loading more songs…", color = AppleTextSecondary, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+                                        when {
+                                            isLoadingMoreTracks -> {
+                                                CircularProgressIndicator(
+                                                    color = AppleRed,
+                                                    strokeWidth = 2.dp,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                                Text("Loading more songs…", color = AppleTextSecondary, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+                                            }
+                                            loadMoreTracksError != null -> {
+                                                Icon(Icons.Rounded.Refresh, null, tint = AppleRed, modifier = Modifier.size(16.dp))
+                                                Text("Tap to retry loading songs", color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                                            }
+                                            else -> {
+                                                Text("Load more songs", color = Color.White, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                                            }
                                         }
                                     }
                                 }
