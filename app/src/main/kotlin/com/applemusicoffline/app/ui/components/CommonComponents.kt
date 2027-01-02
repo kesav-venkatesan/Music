@@ -608,6 +608,7 @@ fun SongRowItem(
     Row(
         modifier = modifier
             .fillMaxWidth()
+            .background(if (isCurrentSong) AppleRed.copy(alpha = 0.08f) else Color.Transparent)
             .clickable(onClick = onClick)
             .padding(start = 16.dp, end = 6.dp, top = 7.dp, bottom = 7.dp),
         verticalAlignment = Alignment.CenterVertically

@@ -1514,24 +1514,26 @@ fun GlobalSearchScreen(
                         Icons.Rounded.Close,
                         "Clear",
                         tint = AppleTextSecondary,
-                        modifier = Modifier.size(18.dp).clickable { query = "" }
+                        modifier = Modifier
+                            .size(20.dp)
+                            .clickable { query = "" }
                     )
-                    Spacer(Modifier.width(4.dp))
-                }
-                val voicePreferredLang = remember(context) {
-                    com.applemusicoffline.app.data.UserProfileStore.load(context).preferredLanguage
-                }
-                com.applemusicoffline.app.ui.components.VoiceSearchMicButton(
-                    activeLanguageHint = if (selectedLanguage == "All") "Auto" else selectedLanguage,
-                    preferredProfileLanguage = voicePreferredLang,
-                    geminiApiKey = geminiApiKey,
-                    selectedGeminiModel = selectedGeminiModel,
-                    onResultQuery = { englishQuery ->
-                        selectedDirector = null
-                        selectedActor = null
-                        query = englishQuery
+                } else {
+                    val voicePreferredLang = remember(context) {
+                        com.applemusicoffline.app.data.UserProfileStore.load(context).preferredLanguage
                     }
-                )
+                    com.applemusicoffline.app.ui.components.VoiceSearchMicButton(
+                        activeLanguageHint = if (selectedLanguage == "All") "Auto" else selectedLanguage,
+                        preferredProfileLanguage = voicePreferredLang,
+                        geminiApiKey = geminiApiKey,
+                        selectedGeminiModel = selectedGeminiModel,
+                        onResultQuery = { englishQuery ->
+                            selectedDirector = null
+                            selectedActor = null
+                            query = englishQuery
+                        }
+                    )
+                }
             }
 
             // Language Filter Chips

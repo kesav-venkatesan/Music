@@ -476,12 +476,19 @@ class PlaybackController(
                 currentSong = song,
                 positionMs = 0L,
                 durationMs = song.durationMs,
+                isPlaying = !song.isCloudStream,
+                isBuffering = song.isCloudStream,
                 history = newHistory
             )
         }
 
         if (_state.value.queue.size < 3 && _state.value.autoplayEnabled) {
-            refillAutoplayQueue(song)
+            // Build autoplay mix off the Main Thread so tapping a song selects on the very first frame!
+            scope.launch(Dispatchers.Default) {
+                if (_state.value.currentSong?.id == song.id && _state.value.queue.size < 3) {
+                    refillAutoplayQueue(song)
+                }
+            }
         }
 
         if (isCastingActiveProvider?.invoke() == true) {
@@ -510,31 +517,33 @@ class PlaybackController(
             ).show()
             return
         }
-        // Immediately stop any previous song's playback AND cancel any in-flight Telegram/OneDrive downloads!
-        activeProxySongId?.let { prevId ->
-            if (prevId != song.id) com.applemusicoffline.app.data.TelegramStreamProxy.abortSession(prevId)
-        }
+        // Immediately snapshot & detach old session IDs synchronously, then abort old sockets/downloads
+        // on IO thread so tapping a song highlights immediately without waiting on network teardown!
+        val prevProxyToAbort = activeProxySongId?.takeIf { it != song.id }
         activeProxySongId = null
-        activeTdlibFileId?.let { prevFid ->
-            com.applemusicoffline.app.data.TdlibStreamProxy.abortSession(prevFid)
-        }
+        val prevTdFidToAbort = activeTdlibFileId
         activeTdlibFileId = null
-        activeTdlibSongId?.let { prevSid ->
-            if (prevSid != song.id) com.applemusicoffline.app.data.TdlibStreamProxy.abortSongSession(prevSid)
-        }
+        val prevTdSidToAbort = activeTdlibSongId?.takeIf { it != song.id }
         activeTdlibSongId = null
-        isFetchingChunkedSongId?.let { prevId ->
-            if (prevId != song.id) com.applemusicoffline.app.data.TelegramChannelStore.cancelActiveChunkSession(prevId)
-        }
-        _state.value.currentSong?.id?.let { prevId ->
-            if (prevId != song.id) com.applemusicoffline.app.data.TelegramChannelStore.cancelActiveChunkSession(prevId)
-        }
+        val prevChunkIdToAbort = isFetchingChunkedSongId?.takeIf { it != song.id }
+        val prevCurIdToAbort = _state.value.currentSong?.id?.takeIf { it != song.id }
         activeChunkFetchJob?.cancel()
         activeChunkFetchJob = null
         activeStreamResolveJob?.cancel()
         activeStreamResolveJob = null
         isFetchingChunkedSongId = null
         pendingSeekTargetMs = null
+        if (prevProxyToAbort != null || prevTdFidToAbort != null || prevTdSidToAbort != null ||
+            prevChunkIdToAbort != null || prevCurIdToAbort != null
+        ) {
+            scope.launch(Dispatchers.IO) {
+                prevProxyToAbort?.let { com.applemusicoffline.app.data.TelegramStreamProxy.abortSession(it) }
+                prevTdFidToAbort?.let { com.applemusicoffline.app.data.TdlibStreamProxy.abortSession(it) }
+                prevTdSidToAbort?.let { com.applemusicoffline.app.data.TdlibStreamProxy.abortSongSession(it) }
+                prevChunkIdToAbort?.let { com.applemusicoffline.app.data.TelegramChannelStore.cancelActiveChunkSession(it) }
+                prevCurIdToAbort?.let { com.applemusicoffline.app.data.TelegramChannelStore.cancelActiveChunkSession(it) }
+            }
+        }
         // Pause (do NOT clearMediaItems!) so the lock-screen & notification media card stays
         // visible and interactive even when rapidly skipping 3–5+ Telegram or OneDrive songs!
         runCatching {

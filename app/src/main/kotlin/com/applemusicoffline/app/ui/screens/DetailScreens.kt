@@ -666,8 +666,8 @@ fun SongCollectionDetailScreen(
                 contentPadding = PaddingValues(
                     bottom = when {
                         enableSearch && isSearchOpen && imeOpen -> 74.dp
-                        enableSearch && hasMiniPlayer -> 228.dp
-                        enableSearch -> 166.dp
+                        enableSearch && hasMiniPlayer -> 246.dp
+                        enableSearch -> 176.dp
                         else -> bottomPadding.calculateBottomPadding() + 36.dp
                     }
                 )
@@ -827,7 +827,7 @@ fun SongCollectionDetailScreen(
                         .fillMaxWidth()
                         .then(if (imeOpen) Modifier.imePadding() else Modifier.navigationBarsPadding())
                         .padding(horizontal = 14.dp)
-                        .padding(bottom = if (imeOpen) 10.dp else if (hasMiniPlayer) 152.dp else 90.dp)
+                        .padding(bottom = if (imeOpen) 10.dp else if (hasMiniPlayer) 170.dp else 100.dp)
                         .height(50.dp)
                         .shadow(14.dp, capsuleShape, ambientColor = Color.Black, spotColor = Color.Black)
                         .clip(capsuleShape)
@@ -889,7 +889,7 @@ fun SongCollectionDetailScreen(
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
                         .navigationBarsPadding()
-                        .padding(end = 16.dp, bottom = if (hasMiniPlayer) 152.dp else 90.dp)
+                        .padding(end = 16.dp, bottom = if (hasMiniPlayer) 170.dp else 100.dp)
                         .size(52.dp)
                         .shadow(14.dp, CircleShape, ambientColor = Color.Black, spotColor = Color.Black)
                         .clip(CircleShape)

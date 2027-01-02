@@ -2258,8 +2258,8 @@ private fun StreamsHubScreen(
                     contentPadding = PaddingValues(
                         bottom = when {
                             isSearchOpen && imeOpen -> 74.dp
-                            hasMiniPlayer -> 228.dp
-                            else -> 166.dp
+                            hasMiniPlayer -> 246.dp
+                            else -> 176.dp
                         }
                     )
                 ) {
@@ -2289,7 +2289,7 @@ private fun StreamsHubScreen(
                     .fillMaxWidth()
                     .then(if (imeOpen) Modifier.imePadding() else Modifier.navigationBarsPadding())
                     .padding(horizontal = 14.dp)
-                    .padding(bottom = if (imeOpen) 10.dp else if (hasMiniPlayer) 152.dp else 90.dp)
+                    .padding(bottom = if (imeOpen) 10.dp else if (hasMiniPlayer) 170.dp else 100.dp)
                     .height(50.dp)
                     .shadow(14.dp, capsuleShape, ambientColor = Color.Black, spotColor = Color.Black)
                     .clip(capsuleShape)
@@ -2354,7 +2354,7 @@ private fun StreamsHubScreen(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .navigationBarsPadding()
-                    .padding(end = 16.dp, bottom = if (hasMiniPlayer) 152.dp else 90.dp)
+                    .padding(end = 16.dp, bottom = if (hasMiniPlayer) 170.dp else 100.dp)
                     .size(52.dp)
                     .shadow(14.dp, CircleShape, ambientColor = Color.Black, spotColor = Color.Black)
                     .clip(CircleShape)
