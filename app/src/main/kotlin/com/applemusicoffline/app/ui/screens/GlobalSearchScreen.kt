@@ -391,16 +391,32 @@ fun GlobalSearchScreen(
             selectedActor != null
     ) {
         when {
-            showTelegramSettings -> showTelegramSettings = false
-            telegramSendTrack != null -> telegramSendTrack = null
-            showRequestsSheet -> onCloseRequests()
+            showTelegramSettings -> {
+                clearSearchFocus()
+                showTelegramSettings = false
+            }
+            telegramSendTrack != null -> {
+                clearSearchFocus()
+                telegramSendTrack = null
+            }
+            showRequestsSheet -> {
+                clearSearchFocus()
+                onCloseRequests()
+            }
             activeDetailTrack != null || activeDetailAlbum != null -> {
+                clearSearchFocus()
                 activeDetailTrack = null
                 activeDetailAlbum = null
                 activeDetailMovieRef = null
+                activeAlbumTracks = emptyList()
+                isLoadingAlbumTracks = false
             }
-            query.isNotBlank() -> query = ""
+            query.isNotBlank() -> {
+                clearSearchFocus()
+                query = ""
+            }
             selectedDirector != null || selectedActor != null -> {
+                clearSearchFocus()
                 selectedDirector = null
                 selectedActor = null
                 personMovies = emptyList()
@@ -411,19 +427,79 @@ fun GlobalSearchScreen(
         }
     }
 
-    // Dedicated streaming preview MediaPlayer with REAL Play / Pause / Resume!
+    // Dedicated streaming preview MediaPlayer with REAL Play / Pause / Resume + instant Loading state!
     var previewPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
     var loadedPreviewTrackId by remember { mutableStateOf<Long?>(null) }
+    var loadingPreviewTrackId by remember { mutableStateOf<Long?>(null) }
     var isPreviewPlaying by remember { mutableStateOf(false) }
 
     fun stopPreview() {
-        runCatching { previewPlayer?.stop() }
-        runCatching { previewPlayer?.release() }
+        val oldMp = previewPlayer
         previewPlayer = null
         loadedPreviewTrackId = null
+        loadingPreviewTrackId = null
         isPreviewPlaying = false
         if (com.applemusicoffline.app.playback.ActivePreviewAudioBridge.stopDemoPreview != null) {
             com.applemusicoffline.app.playback.ActivePreviewAudioBridge.stopDemoPreview = null
+        }
+        // Release native MediaPlayer OFF the Main Thread so taps & Back never hang!
+        if (oldMp != null) {
+            Thread({
+                runCatching { oldMp.stop() }
+                runCatching { oldMp.release() }
+            }, "preview-mp-release").apply { isDaemon = true }.start()
+        }
+    }
+
+    fun startPreparedPreviewStream(track: GlobalTrack, url: String, reqGen: Long) {
+        if (com.applemusicoffline.app.playback.ActivePreviewAudioBridge.previewGeneration.get() != reqGen) {
+            return
+        }
+        onPauseLocalPlayer()
+        // Register so starting ANY local/cloud/Telegram bot song immediately stops this demo preview!
+        com.applemusicoffline.app.playback.ActivePreviewAudioBridge.stopDemoPreview = {
+            stopPreview()
+        }
+        runCatching {
+            val mp = MediaPlayer().apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .build()
+                )
+                setDataSource(url)
+                setOnPreparedListener { readyMp ->
+                    // Guard against async prepare finishing AFTER user switched to another track or Telegram bot!
+                    if (com.applemusicoffline.app.playback.ActivePreviewAudioBridge.previewGeneration.get() != reqGen ||
+                        previewPlayer !== readyMp
+                    ) {
+                        Thread({
+                            runCatching { readyMp.stop() }
+                            runCatching { readyMp.release() }
+                        }, "preview-mp-release").apply { isDaemon = true }.start()
+                        return@setOnPreparedListener
+                    }
+                    loadingPreviewTrackId = null
+                    isPreviewPlaying = true
+                    readyMp.start()
+                }
+                setOnCompletionListener { finishedMp ->
+                    if (previewPlayer === finishedMp) stopPreview()
+                }
+                setOnErrorListener { failedMp, _, _ ->
+                    if (previewPlayer === failedMp) stopPreview()
+                    true
+                }
+                prepareAsync()
+            }
+            previewPlayer = mp
+            loadedPreviewTrackId = track.trackId
+            loadingPreviewTrackId = track.trackId
+            isPreviewPlaying = false
+        }.onFailure {
+            stopPreview()
+            Toast.makeText(context, "Could not stream preview", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -436,27 +512,15 @@ fun GlobalSearchScreen(
             onPlayTrackViaTelegram(track)
             return
         }
-        val url = track.previewUrl
-        if (url.isNullOrBlank()) {
-            val reqGen = com.applemusicoffline.app.playback.ActivePreviewAudioBridge.nextGeneration()
-            // Single-track lookup for Apple's official 30s preview if this came from JioSaavn!
-            scope.launch {
-                val resolved = GlobalMusicClient.findApplePreviewUrl(track)
-                // If user started a Telegram bot / library song while looking up the URL, abort silently!
-                if (com.applemusicoffline.app.playback.ActivePreviewAudioBridge.previewGeneration.get() != reqGen) {
-                    return@launch
-                }
-                if (resolved.isNullOrBlank()) {
-                    Toast.makeText(context, "No preview available — switch to Telegram mode for full song", Toast.LENGTH_SHORT).show()
-                } else {
-                    togglePreview(track.copy(previewUrl = resolved))
-                }
-            }
+        // Tapping the same song while it is still loading cancels it immediately!
+        if (loadingPreviewTrackId == track.trackId) {
+            com.applemusicoffline.app.playback.ActivePreviewAudioBridge.nextGeneration()
+            stopPreview()
             return
         }
-        onPauseLocalPlayer()
-        // Same track: true Pause / Resume toggle!
+        // Same track already prepared: true Pause / Resume toggle!
         if (loadedPreviewTrackId == track.trackId && previewPlayer != null) {
+            onPauseLocalPlayer()
             runCatching {
                 val mp = previewPlayer!!
                 if (mp.isPlaying) {
@@ -472,49 +536,31 @@ fun GlobalSearchScreen(
             }.onFailure { stopPreview() }
             return
         }
+
+        // Immediately show selected + loading spinner BEFORE resolving/buffering the demo URL!
         stopPreview()
-        val myGen = com.applemusicoffline.app.playback.ActivePreviewAudioBridge.nextGeneration()
-        // Register so starting ANY local/cloud/Telegram bot song immediately stops this demo preview!
-        com.applemusicoffline.app.playback.ActivePreviewAudioBridge.stopDemoPreview = {
-            stopPreview()
-        }
-        runCatching {
-            val mp = MediaPlayer().apply {
-                setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .build()
-                )
-                setDataSource(url)
-                setOnPreparedListener { readyMp ->
-                    // Guard against async prepare finishing AFTER user switched to a Telegram bot song!
-                    if (com.applemusicoffline.app.playback.ActivePreviewAudioBridge.previewGeneration.get() != myGen ||
-                        previewPlayer !== readyMp
-                    ) {
-                        runCatching { readyMp.stop() }
-                        runCatching { readyMp.release() }
-                        return@setOnPreparedListener
-                    }
-                    readyMp.start()
-                    isPreviewPlaying = true
+        val reqGen = com.applemusicoffline.app.playback.ActivePreviewAudioBridge.nextGeneration()
+        loadedPreviewTrackId = track.trackId
+        loadingPreviewTrackId = track.trackId
+        isPreviewPlaying = false
+
+        val url = track.previewUrl
+        if (url.isNullOrBlank()) {
+            scope.launch {
+                val resolved = GlobalMusicClient.findApplePreviewUrl(track)
+                if (com.applemusicoffline.app.playback.ActivePreviewAudioBridge.previewGeneration.get() != reqGen) {
+                    return@launch
                 }
-                setOnCompletionListener { finishedMp ->
-                    if (previewPlayer === finishedMp) stopPreview()
+                if (resolved.isNullOrBlank()) {
+                    if (loadingPreviewTrackId == track.trackId) stopPreview()
+                    Toast.makeText(context, "No preview available — switch to Telegram mode for full song", Toast.LENGTH_SHORT).show()
+                } else {
+                    startPreparedPreviewStream(track.copy(previewUrl = resolved), resolved, reqGen)
                 }
-                setOnErrorListener { failedMp, _, _ ->
-                    if (previewPlayer === failedMp) stopPreview()
-                    true
-                }
-                prepareAsync()
             }
-            previewPlayer = mp
-            loadedPreviewTrackId = track.trackId
-            isPreviewPlaying = true
-        }.onFailure {
-            stopPreview()
-            Toast.makeText(context, "Could not stream preview", Toast.LENGTH_SHORT).show()
+            return
         }
+        startPreparedPreviewStream(track, url, reqGen)
     }
 
     fun openTrackDetail(track: GlobalTrack) {
@@ -2541,11 +2587,14 @@ fun GlobalSearchScreen(
                         val visibleTracksLimit = sessionState.visibleTracksLimitState.value
                         val shownTracks = tracks.take(visibleTracksLimit)
                         items(shownTracks, key = { "gt_${it.trackId}" }) { track ->
-                            val isActive = loadedPreviewTrackId == track.trackId && isPreviewPlaying
+                            val isTrackLoading = loadingPreviewTrackId == track.trackId
+                            val isActive = loadedPreviewTrackId == track.trackId && isPreviewPlaying && !isTrackLoading
+                            val isSelected = isTrackLoading || isActive
                             val matchedCloudSong = findCloudMatch(track)
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .background(if (isSelected) AppleRed.copy(alpha = 0.08f) else Color.Transparent)
                                     .combinedClickable(
                                         onClick = { openTrackDetail(track) },
                                         onLongClick = {
@@ -2562,15 +2611,24 @@ fun GlobalSearchScreen(
                                         shape = RoundedCornerShape(9.dp),
                                         iconSize = 20.dp
                                     )
-                                    if (isActive) {
+                                    if (isSelected) {
                                         Box(
                                             modifier = Modifier
                                                 .size(54.dp)
                                                 .clip(RoundedCornerShape(9.dp))
-                                                .background(Color.Black.copy(alpha = 0.52f)),
+                                                .background(Color.Black.copy(alpha = 0.52f))
+                                                .border(1.dp, AppleRed.copy(alpha = 0.65f), RoundedCornerShape(9.dp)),
                                             contentAlignment = Alignment.Center
                                         ) {
-                                            Icon(Icons.Rounded.GraphicEq, null, tint = AppleRed, modifier = Modifier.size(22.dp))
+                                            if (isTrackLoading) {
+                                                CircularProgressIndicator(
+                                                    color = AppleRed,
+                                                    strokeWidth = 2.dp,
+                                                    modifier = Modifier.size(20.dp)
+                                                )
+                                            } else {
+                                                Icon(Icons.Rounded.GraphicEq, null, tint = AppleRed, modifier = Modifier.size(22.dp))
+                                            }
                                         }
                                     }
                                 }
@@ -2578,9 +2636,9 @@ fun GlobalSearchScreen(
                                 Column(modifier = Modifier.weight(1f).clipToBounds()) {
                                     Text(
                                         track.title,
-                                        color = if (isActive) AppleRed else Color.White,
+                                        color = if (isSelected) AppleRed else Color.White,
                                         fontSize = 15.5.sp,
-                                        fontWeight = FontWeight.Medium,
+                                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.fillMaxWidth()
@@ -2613,10 +2671,10 @@ fun GlobalSearchScreen(
                                                     .border(0.7.dp, Color(0xFFFF8CA2).copy(alpha = 0.55f), CircleShape)
                                             } else {
                                                 Modifier
-                                                    .background(if (isActive) AppleRed.copy(alpha = 0.22f) else Color(0xFF1A1A1F))
+                                                    .background(if (isSelected) AppleRed.copy(alpha = 0.24f) else Color(0xFF1A1A1F))
                                                     .border(
-                                                        width = 0.6.dp,
-                                                        color = if (isActive) AppleRed.copy(alpha = 0.5f) else Color.White.copy(alpha = 0.14f),
+                                                        width = if (isSelected) 1.dp else 0.6.dp,
+                                                        color = if (isSelected) AppleRed.copy(alpha = 0.78f) else Color.White.copy(alpha = 0.14f),
                                                         shape = CircleShape
                                                     )
                                             }
@@ -2631,12 +2689,20 @@ fun GlobalSearchScreen(
                                         },
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    Icon(
-                                        if (isActive) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                        if (isActive) "Pause" else if (hasInCloud) "Play from cloud" else if (telegramRealAudioMode) "Play via Telegram" else "Play preview",
-                                        tint = if (isActive && !hasInCloud) AppleRed else Color.White,
-                                        modifier = Modifier.size(19.dp)
-                                    )
+                                    if (isTrackLoading) {
+                                        CircularProgressIndicator(
+                                            color = if (hasInCloud) Color.White else AppleRed,
+                                            strokeWidth = 2.dp,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    } else {
+                                        Icon(
+                                            if (isActive) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                            if (isActive) "Pause" else if (hasInCloud) "Play from cloud" else if (telegramRealAudioMode) "Play via Telegram" else "Play preview",
+                                            tint = if (isActive && !hasInCloud) AppleRed else Color.White,
+                                            modifier = Modifier.size(19.dp)
+                                        )
+                                    }
                                 }
                                 Spacer(Modifier.width(10.dp))
                                 // Fixed-width trailing slot guarantees razor-straight vertical alignment of all Play circles!
@@ -2717,11 +2783,11 @@ fun GlobalSearchScreen(
             }
         }
 
-        // Smooth Full-Screen Track / Movie Album Detail Overlay (ZERO nested-scroll shake!)
+        // Smooth Full-Screen Track / Movie Album Detail Overlay (fast crisp fade for instant Back!)
         AnimatedVisibility(
             visible = activeDetailTrack != null || activeDetailAlbum != null,
-            enter = slideInVertically(initialOffsetY = { it / 2 }) + fadeIn(),
-            exit = slideOutVertically(targetOffsetY = { it / 2 }) + fadeOut()
+            enter = fadeIn(animationSpec = androidx.compose.animation.core.tween(130)),
+            exit = fadeOut(animationSpec = androidx.compose.animation.core.tween(90))
         ) {
             val detailTrack = activeDetailTrack
             val detailAlbum = activeDetailAlbum
@@ -2756,6 +2822,7 @@ fun GlobalSearchScreen(
                 isLoadingAlbumTracks = isLoadingAlbumTracks,
                 listState = sessionState.detailListState,
                 playingPreviewTrackId = activePreviewId,
+                loadingPreviewTrackId = loadingPreviewTrackId,
                 telegramRealAudioMode = effectiveTgMode,
                 allowCloudWrite = canUseTelegramInDiscover,
                 myRequestedTrackKeys = myRequestedTrackKeys,
@@ -2806,9 +2873,12 @@ fun GlobalSearchScreen(
                     if (canInsertToChannel) insertActionTrack = t
                 },
                 onDismiss = {
+                    clearSearchFocus()
                     activeDetailTrack = null
                     activeDetailAlbum = null
                     activeDetailMovieRef = null
+                    activeAlbumTracks = emptyList()
+                    isLoadingAlbumTracks = false
                 }
             )
         }
@@ -2816,14 +2886,15 @@ fun GlobalSearchScreen(
         // Requests Overlay: Private owner sees ALL requests; Public friend sees ONLY his own requests!
         AnimatedVisibility(
             visible = showRequestsSheet && (isPrivateAccount || hasFirebaseConfigured),
-            enter = slideInVertically(initialOffsetY = { it / 2 }) + fadeIn(),
-            exit = slideOutVertically(targetOffsetY = { it / 2 }) + fadeOut()
+            enter = fadeIn(animationSpec = androidx.compose.animation.core.tween(130)),
+            exit = fadeOut(animationSpec = androidx.compose.animation.core.tween(90))
         ) {
             SongRequestsOverlay(
                 requests = displayedRequests,
                 isOwnerView = isPrivateAccount,
                 isLoading = isLoadingRequests,
                 playingPreviewTrackId = if (isPreviewPlaying) loadedPreviewTrackId else null,
+                loadingPreviewTrackId = loadingPreviewTrackId,
                 showModeToggle = false,
                 telegramRealAudioMode = effectiveTgMode,
                 findCloudMatch = findCloudMatch,
@@ -3041,6 +3112,7 @@ private fun SongRequestsOverlay(
     isOwnerView: Boolean = true,
     isLoading: Boolean,
     playingPreviewTrackId: Long?,
+    loadingPreviewTrackId: Long? = null,
     showModeToggle: Boolean = false,
     telegramRealAudioMode: Boolean = false,
     findCloudMatch: (GlobalTrack) -> Song? = { null },
@@ -3306,7 +3378,9 @@ private fun SongRequestsOverlay(
                     }
                     items(visibleRequests, key = { it.key }) { entry ->
                         val track = entry.track
-                        val isActive = playingPreviewTrackId == track.trackId
+                        val isReqLoading = loadingPreviewTrackId == track.trackId
+                        val isActive = playingPreviewTrackId == track.trackId && !isReqLoading
+                        val isSelected = isReqLoading || isActive
                         val cloudMatch = findCloudMatch(track)
                         val dismissState = rememberSwipeToDismissBoxState()
                         LaunchedEffect(dismissState.currentValue) {
@@ -3374,9 +3448,9 @@ private fun SongRequestsOverlay(
                                     Column(modifier = Modifier.weight(1f).clipToBounds()) {
                                         Text(
                                             track.title,
-                                            color = if (isActive) AppleRed else Color.White,
+                                            color = if (isSelected) AppleRed else Color.White,
                                             fontSize = 15.5.sp,
-                                            fontWeight = FontWeight.Medium,
+                                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                             modifier = Modifier.fillMaxWidth()
@@ -3431,21 +3505,29 @@ private fun SongRequestsOverlay(
                                         modifier = Modifier
                                             .size(34.dp)
                                             .clip(CircleShape)
-                                            .background(if (isActive) AppleRed.copy(alpha = 0.22f) else Color(0xFF1A1A1F))
+                                            .background(if (isSelected) AppleRed.copy(alpha = 0.24f) else Color(0xFF1A1A1F))
                                             .border(
-                                                width = 0.6.dp,
-                                                color = if (isActive) AppleRed.copy(alpha = 0.5f) else Color.White.copy(alpha = 0.14f),
+                                                width = if (isSelected) 1.dp else 0.6.dp,
+                                                color = if (isSelected) AppleRed.copy(alpha = 0.78f) else Color.White.copy(alpha = 0.14f),
                                                 shape = CircleShape
                                             )
                                             .clickable { onPlay(track) },
                                         contentAlignment = Alignment.Center
                                     ) {
-                                        Icon(
-                                            if (isActive) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                            if (cloudMatch != null) "Play from cloud" else if (telegramRealAudioMode) "Play via Telegram" else "Play demo",
-                                            tint = if (isActive) AppleRed else Color.White,
-                                            modifier = Modifier.size(19.dp)
-                                        )
+                                        if (isReqLoading) {
+                                            CircularProgressIndicator(
+                                                color = AppleRed,
+                                                strokeWidth = 2.dp,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        } else {
+                                            Icon(
+                                                if (isActive) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                                if (cloudMatch != null) "Play from cloud" else if (telegramRealAudioMode) "Play via Telegram" else "Play demo",
+                                                tint = if (isActive) AppleRed else Color.White,
+                                                modifier = Modifier.size(19.dp)
+                                            )
+                                        }
                                     }
                                     Spacer(Modifier.width(10.dp))
                                     Box(modifier = Modifier.width(78.dp), contentAlignment = Alignment.Center) {
@@ -3642,6 +3724,7 @@ private fun GlobalDetailFullOverlay(
     isLoadingAlbumTracks: Boolean,
     listState: LazyListState = rememberLazyListState(),
     playingPreviewTrackId: Long?,
+    loadingPreviewTrackId: Long? = null,
     telegramRealAudioMode: Boolean,
     allowCloudWrite: Boolean = true,
     myRequestedTrackKeys: Set<String> = emptySet(),
@@ -3903,13 +3986,15 @@ private fun GlobalDetailFullOverlay(
                     }
                 } else {
                     itemsIndexed(albumTracks, key = { idx, sub -> "sub_${sub.trackId}_$idx" }) { idx, sub ->
-                        val isSubPlaying = playingPreviewTrackId == sub.trackId
+                        val isSubLoading = loadingPreviewTrackId == sub.trackId
+                        val isSubPlaying = playingPreviewTrackId == sub.trackId && !isSubLoading
+                        val isSubSelected = isSubLoading || isSubPlaying
                         val matchedSubTg = findTelegramCloudMatch(sub)
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(12.dp))
-                                .background(if (isSubPlaying) AppleRed.copy(alpha = 0.14f) else Color.Transparent)
+                                .background(if (isSubSelected) AppleRed.copy(alpha = 0.14f) else Color.Transparent)
                                 .combinedClickable(
                                     onClick = {
                                         if (matchedSubTg != null) onPlayCloudSong(matchedSubTg)
@@ -3921,19 +4006,23 @@ private fun GlobalDetailFullOverlay(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Box(modifier = Modifier.width(28.dp), contentAlignment = Alignment.Center) {
-                                if (isSubPlaying) {
-                                    Icon(Icons.Rounded.GraphicEq, null, tint = AppleRed, modifier = Modifier.size(18.dp))
-                                } else {
-                                    Text("${idx + 1}", color = AppleTextSecondary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                                when {
+                                    isSubLoading -> CircularProgressIndicator(
+                                        color = AppleRed,
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    isSubPlaying -> Icon(Icons.Rounded.GraphicEq, null, tint = AppleRed, modifier = Modifier.size(18.dp))
+                                    else -> Text("${idx + 1}", color = AppleTextSecondary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                                 }
                             }
                             Spacer(Modifier.width(6.dp))
                             Column(modifier = Modifier.weight(1f).clipToBounds()) {
                                 Text(
                                     sub.title,
-                                    color = if (isSubPlaying) AppleRed else Color.White,
+                                    color = if (isSubSelected) AppleRed else Color.White,
                                     fontSize = 15.sp,
-                                    fontWeight = if (isSubPlaying) FontWeight.SemiBold else FontWeight.Normal,
+                                    fontWeight = if (isSubSelected) FontWeight.SemiBold else FontWeight.Normal,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.fillMaxWidth()
@@ -3965,10 +4054,10 @@ private fun GlobalDetailFullOverlay(
                                                 .border(0.7.dp, Color(0xFFFF8CA2).copy(alpha = 0.55f), CircleShape)
                                         } else {
                                             Modifier
-                                                .background(if (isSubPlaying) AppleRed.copy(alpha = 0.22f) else Color(0xFF1A1A1F))
+                                                .background(if (isSubSelected) AppleRed.copy(alpha = 0.24f) else Color(0xFF1A1A1F))
                                                 .border(
-                                                    width = 0.6.dp,
-                                                    color = if (isSubPlaying) AppleRed.copy(alpha = 0.5f) else Color.White.copy(alpha = 0.14f),
+                                                    width = if (isSubSelected) 1.dp else 0.6.dp,
+                                                    color = if (isSubSelected) AppleRed.copy(alpha = 0.78f) else Color.White.copy(alpha = 0.14f),
                                                     shape = CircleShape
                                                 )
                                         }
@@ -3979,12 +4068,20 @@ private fun GlobalDetailFullOverlay(
                                     },
                                 contentAlignment = Alignment.Center
                             ) {
-                                Icon(
-                                    if (isSubPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                    if (isSubPlaying) "Pause" else if (subHasInCloud) "Play from cloud" else if (telegramRealAudioMode) "Play via Telegram" else "Play preview",
-                                    tint = if (isSubPlaying && !subHasInCloud) AppleRed else Color.White,
-                                    modifier = Modifier.size(19.dp)
-                                )
+                                if (isSubLoading) {
+                                    CircularProgressIndicator(
+                                        color = if (subHasInCloud) Color.White else AppleRed,
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                } else {
+                                    Icon(
+                                        if (isSubPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                        if (isSubPlaying) "Pause" else if (subHasInCloud) "Play from cloud" else if (telegramRealAudioMode) "Play via Telegram" else "Play preview",
+                                        tint = if (isSubPlaying && !subHasInCloud) AppleRed else Color.White,
+                                        modifier = Modifier.size(19.dp)
+                                    )
+                                }
                             }
                             Spacer(Modifier.width(10.dp))
                             Box(modifier = Modifier.width(78.dp), contentAlignment = Alignment.Center) {
